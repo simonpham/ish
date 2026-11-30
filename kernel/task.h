@@ -39,6 +39,11 @@ struct task {
 
     // locked by sighand->lock
     struct sighand *sighand;
+    // Linux sigaltstack state is per-thread, not shared with the signal-action
+    // table. Runtimes such as Go install one alternate signal stack per M/thread;
+    // sharing this through sighand corrupts signal delivery between threads.
+    addr_t altstack;
+    dword_t altstack_size;
     sigset_t_ blocked;
     sigset_t_ pending;
     sigset_t_ waiting; // if nonzero, an ongoing call to sigtimedwait is waiting on these
@@ -77,6 +82,10 @@ struct task {
 
     addr_t clear_tid;
     addr_t robust_list;
+    addr_t rseq_addr;
+    dword_t rseq_len;
+    dword_t rseq_sig;
+    bool rseq_registered;
 
     // SA_RESTART support: on each syscall entry we snapshot the number and the
     // first arg (x0/ebx), which the return value overwrites. If the syscall is
@@ -138,6 +147,8 @@ struct task {
     // for a host-native process instead of running emulated code.
     pid_t native_pid;
     bool is_native_proxy;
+    // Opt-in cooperative token, published/withdrawn under sighand->lock.
+    struct native_cancel *native_cancel;
 
     // [T-ish-offload-signal-forward] Set while this task is executing an
     // IN-PROCESS offload handler (native_offload_add_handler). Distinct from
@@ -297,10 +308,10 @@ void ish_set_fork_rate_limit(unsigned per_sec, unsigned burst);
 void ish_fork_rate_stats(uint64_t *throttled, uint64_t *bypassed, uint64_t *sleep_ns);
 
 // TODO document
-// Starts the task's thread. Returns 0, or a negative guest errno (_EAGAIN when
-// the host is out of thread resources) -- callers must not assume success.
-__attribute__((warn_unused_result))
-int task_start(struct task *task);
+// pthread_create returns positive error codes; every caller must handle failure.
+int task_start(struct task *task) __attribute__((warn_unused_result));
+// Only for fully initialised tasks whose host thread never started; no locks held.
+void task_discard_unstarted(struct task *task);
 void task_run_current(void);
 
 extern void (*exit_hook)(struct task *task, int code);

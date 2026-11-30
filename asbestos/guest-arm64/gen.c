@@ -4,11 +4,10 @@
  * This file translates ARM64 guest instructions into gadget sequences
  * that can be executed by the asbestos JIT engine.
  *
- * ARM64 uses fixed-width 32-bit instructions, which makes decoding
- * much simpler than x86. The instruction encoding follows a consistent
- * pattern based on the top 4 bits (op0 field).
+ * ARM64 uses fixed-width 32-bit instructions. The instruction encoding
+ * follows a consistent pattern based on the top 4 bits (op0 field).
  *
- * Return value convention (same as x86):
+ * Return value convention:
  *   - return 1 (true): instruction compiled, continue with next instruction
  *   - return 0 (false): block ended (branch, syscall, or error)
  *
@@ -23,6 +22,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "asbestos/gen.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
@@ -30,22 +30,124 @@
 #include "emu/arch/arm64/decode.h"
 #include "emu/interrupt.h"
 
-// The Py_DECREF / Py_INCREF peephole-fusion fast paths below emit gadget_decref
-// / gadget_incref, whose implementations live in control.S. Those gadgets are
-// still a work in progress and are NOT yet committed, so building them in would
-// leave an undefined reference and break a clean-checkout link. Keep the fusions
-// disabled until the control.S side is finished and committed; then delete these
-// two defines (or build with -U...) to re-enable the optimization.
-#define DISABLE_DECREF_FUSION 1
-#define DISABLE_INCREF_FUSION 1
-
 // Gadget declarations
 extern void gadget_interrupt(void);
 extern void gadget_exit(void);
 extern void gadget_prebuilt_entry(void);
 extern void gadget_set_pc(void);
+extern void gadget_set_jit_saved_pc(void);
 extern void gadget_trace(void);
 extern void gadget_check_highbits(void);
+
+static bool arm64_fusion_stats_enabled;
+static bool arm64_internal_continue_enabled;
+static bool arm64_internal_continue_taken_enabled;
+static uint64_t arm64_fusion_cmp_bcond_count;
+static uint64_t arm64_fusion_subs_bcond_count;
+static uint64_t arm64_fusion_adrp_add_count;
+static uint64_t arm64_fusion_adrp_ldr64_count;
+static uint64_t arm64_fusion_addsub_fast_count;
+static uint64_t arm64_fusion_addsub_cbz_count;
+static uint64_t arm64_fusion_addsub_ldr64_count;
+static uint64_t arm64_fusion_addsub_ldr32_count;
+static uint64_t arm64_fusion_addsub_ldr16_count;
+static uint64_t arm64_fusion_addsub_ldr8_count;
+static uint64_t arm64_fusion_addsub_str64_count;
+static uint64_t arm64_fusion_addsub_str32_count;
+static uint64_t arm64_fusion_addsub_str16_count;
+static uint64_t arm64_fusion_addsub_str8_count;
+static uint64_t arm64_fusion_ldr64_cbz64_count;
+static uint64_t arm64_fusion_ldr64_sp_cbz64_count;
+static uint64_t arm64_fusion_ldr32_sx_cbz64_count;
+static uint64_t arm64_fusion_ldr16_sx_cbz_count;
+static uint64_t arm64_fusion_ldr8_sx_cbz_count;
+static uint64_t arm64_fusion_ldr32_cbz32_count;
+static uint64_t arm64_fusion_ldr16_cbz32_count;
+static uint64_t arm64_fusion_ldr8_cbz32_count;
+static uint64_t arm64_fusion_addsub_ldr_candidate_count;
+static uint64_t arm64_fusion_addsub_str_candidate_count;
+static uint64_t arm64_fusion_ldr_cbz_candidate_count;
+static uint64_t arm64_fusion_ldr64_cbz64_candidate_count;
+static uint64_t arm64_fusion_ldr64_sp_cbz64_candidate_count;
+static uint64_t arm64_fusion_ldr32_sx_cbz64_candidate_count;
+static uint64_t arm64_fusion_ldr16_sx_cbz_candidate_count;
+static uint64_t arm64_fusion_ldr8_sx_cbz_candidate_count;
+static uint64_t arm64_internal_continue_count;
+static uint64_t arm64_internal_continue_bcond_fallthrough_count;
+static uint64_t arm64_internal_continue_bcond_taken_count;
+static uint64_t arm64_internal_continue_cbz_fallthrough_count;
+static uint64_t arm64_internal_continue_cbz_taken_count;
+static uint64_t arm64_internal_continue_tbz_fallthrough_count;
+static uint64_t arm64_internal_continue_tbz_taken_count;
+static bool arm64_fusion_stats_dumped;
+
+void arm64_fusion_stats_dump_if_enabled(void) {
+    if (!arm64_fusion_stats_enabled || arm64_fusion_stats_dumped)
+        return;
+    arm64_fusion_stats_dumped = true;
+    fprintf(stderr,
+            "ARM64_FUSION_STATS cmp_bcond=%llu subs_bcond=%llu adrp_add=%llu adrp_ldr64=%llu addsub_fast=%llu addsub_cbz=%llu addsub_ldr64=%llu addsub_ldr32=%llu addsub_ldr16=%llu addsub_ldr8=%llu addsub_str64=%llu addsub_str32=%llu addsub_str16=%llu addsub_str8=%llu ldr64_cbz64=%llu ldr64_sp_cbz64=%llu ldr32_sx_cbz64=%llu ldr16_sx_cbz=%llu ldr8_sx_cbz=%llu ldr32_cbz32=%llu ldr16_cbz32=%llu ldr8_cbz32=%llu addsub_ldr_cand=%llu addsub_str_cand=%llu ldr_cbz_cand=%llu ldr64_cbz64_cand=%llu ldr64_sp_cbz64_cand=%llu ldr32_sx_cbz64_cand=%llu ldr16_sx_cbz_cand=%llu ldr8_sx_cbz_cand=%llu internal_continue=%llu internal_continue_bcond_fallthrough=%llu internal_continue_bcond_taken=%llu internal_continue_cbz_fallthrough=%llu internal_continue_cbz_taken=%llu internal_continue_tbz_fallthrough=%llu internal_continue_tbz_taken=%llu\n",
+            (unsigned long long)arm64_fusion_cmp_bcond_count,
+            (unsigned long long)arm64_fusion_subs_bcond_count,
+            (unsigned long long)arm64_fusion_adrp_add_count,
+            (unsigned long long)arm64_fusion_adrp_ldr64_count,
+            (unsigned long long)arm64_fusion_addsub_fast_count,
+            (unsigned long long)arm64_fusion_addsub_cbz_count,
+            (unsigned long long)arm64_fusion_addsub_ldr64_count,
+            (unsigned long long)arm64_fusion_addsub_ldr32_count,
+            (unsigned long long)arm64_fusion_addsub_ldr16_count,
+            (unsigned long long)arm64_fusion_addsub_ldr8_count,
+            (unsigned long long)arm64_fusion_addsub_str64_count,
+            (unsigned long long)arm64_fusion_addsub_str32_count,
+            (unsigned long long)arm64_fusion_addsub_str16_count,
+            (unsigned long long)arm64_fusion_addsub_str8_count,
+            (unsigned long long)arm64_fusion_ldr64_cbz64_count,
+            (unsigned long long)arm64_fusion_ldr64_sp_cbz64_count,
+            (unsigned long long)arm64_fusion_ldr32_sx_cbz64_count,
+            (unsigned long long)arm64_fusion_ldr16_sx_cbz_count,
+            (unsigned long long)arm64_fusion_ldr8_sx_cbz_count,
+            (unsigned long long)arm64_fusion_ldr32_cbz32_count,
+            (unsigned long long)arm64_fusion_ldr16_cbz32_count,
+            (unsigned long long)arm64_fusion_ldr8_cbz32_count,
+            (unsigned long long)arm64_fusion_addsub_ldr_candidate_count,
+            (unsigned long long)arm64_fusion_addsub_str_candidate_count,
+            (unsigned long long)arm64_fusion_ldr_cbz_candidate_count,
+            (unsigned long long)arm64_fusion_ldr64_cbz64_candidate_count,
+            (unsigned long long)arm64_fusion_ldr64_sp_cbz64_candidate_count,
+            (unsigned long long)arm64_fusion_ldr32_sx_cbz64_candidate_count,
+            (unsigned long long)arm64_fusion_ldr16_sx_cbz_candidate_count,
+            (unsigned long long)arm64_fusion_ldr8_sx_cbz_candidate_count,
+            (unsigned long long)arm64_internal_continue_count,
+            (unsigned long long)arm64_internal_continue_bcond_fallthrough_count,
+            (unsigned long long)arm64_internal_continue_bcond_taken_count,
+            (unsigned long long)arm64_internal_continue_cbz_fallthrough_count,
+            (unsigned long long)arm64_internal_continue_cbz_taken_count,
+            (unsigned long long)arm64_internal_continue_tbz_fallthrough_count,
+            (unsigned long long)arm64_internal_continue_tbz_taken_count);
+    fflush(stderr);
+}
+
+void arm64_fusion_stats_set_enabled_from_env(const char *env) {
+    arm64_fusion_stats_enabled = env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+void arm64_internal_continue_set_enabled_from_env(const char *env) {
+    arm64_internal_continue_enabled = env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+void arm64_internal_continue_taken_set_enabled_from_env(const char *env) {
+    arm64_internal_continue_taken_enabled = env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+#define ARM64_FUSION_STAT_INC(counter) do { \
+    if (arm64_fusion_stats_enabled) \
+        (counter)++; \
+} while (0)
+
+#define ARM64_INTERNAL_CONTINUE_STAT_INC(counter) do { \
+    ARM64_FUSION_STAT_INC(arm64_internal_continue_count); \
+    ARM64_FUSION_STAT_INC(counter); \
+} while (0)
 
 // Data processing gadgets
 extern void gadget_load_reg(void);
@@ -99,8 +201,12 @@ extern void gadget_cbz_64(void);
 extern void gadget_cbz_32(void);
 extern void gadget_cbnz_64(void);
 extern void gadget_cbnz_32(void);
+extern void gadget_cbz_fallthrough_internal(void);
+extern void gadget_cbz_taken_internal(void);
 extern void gadget_tbz(void);
 extern void gadget_tbnz(void);
+extern void gadget_tbz_fallthrough_internal(void);
+extern void gadget_tbz_taken_internal(void);
 extern void gadget_bcond(void);
 extern void gadget_svc(void);
 
@@ -124,60 +230,34 @@ extern void gadget_add_imm_32(void);
 extern void gadget_sub_imm_32(void);
 extern void gadget_adds_imm_32(void);
 extern void gadget_subs_imm_32(void);
+extern void gadget_fused_addsub_cbz(void);
+extern void gadget_fused_addsub_cbnz(void);
+extern void gadget_fused_addsub_ldr64_imm(void);
+extern void gadget_fused_addsub_ldr32_imm(void);
+extern void gadget_fused_addsub_ldr16_imm(void);
+extern void gadget_fused_addsub_ldr8_imm(void);
+extern void gadget_fused_addsub_str64_imm(void);
+extern void gadget_fused_addsub_str32_imm(void);
+extern void gadget_fused_addsub_str16_imm(void);
+extern void gadget_fused_addsub_str8_imm(void);
+extern void gadget_fused_ldr64_cbz_imm(void);
+extern void gadget_fused_ldr64_cbnz_imm(void);
+extern void gadget_fused_ldr64_sp_cbz_imm(void);
+extern void gadget_fused_ldr64_sp_cbnz_imm(void);
+extern void gadget_fused_ldr32_sx_cbz_imm(void);
+extern void gadget_fused_ldr32_sx_cbnz_imm(void);
+extern void gadget_fused_ldr_sx_cbz_imm(void);
+extern void gadget_fused_ldr_sx_cbnz_imm(void);
+extern void gadget_fused_ldr32_cbz_imm(void);
+extern void gadget_fused_ldr32_cbnz_imm(void);
+extern void gadget_fused_ldr16_cbz_imm(void);
+extern void gadget_fused_ldr16_cbnz_imm(void);
+extern void gadget_fused_ldr8_cbz_imm(void);
+extern void gadget_fused_ldr8_cbnz_imm(void);
 extern void gadget_adds_reg_64_nshift(void);
 extern void gadget_subs_reg_64_nshift(void);
 extern void gadget_add_reg_64_nshift(void);
 extern void gadget_sub_reg_64_nshift(void);
-extern void gadget_and_reg_64_nshift(void);
-extern void gadget_orr_reg_64_nshift(void);
-extern void gadget_eor_reg_64_nshift(void);
-extern void gadget_add_reg_32_nshift(void);
-extern void gadget_sub_reg_32_nshift(void);
-extern void gadget_and_reg_32_nshift(void);
-extern void gadget_orr_reg_32_nshift(void);
-extern void gadget_eor_reg_32_nshift(void);
-extern void gadget_lsl_imm_32(void);
-extern void gadget_lsl_imm_64(void);
-extern void gadget_lsr_imm_32(void);
-extern void gadget_lsr_imm_64(void);
-extern void gadget_asr_imm_32(void);
-extern void gadget_asr_imm_64(void);
-extern void gadget_adds_reg_32_nshift(void);
-extern void gadget_subs_reg_32_nshift(void);
-extern void gadget_and_imm_64_simple(void);
-extern void gadget_and_imm_32_simple(void);
-extern void gadget_ands_imm_64(void);
-extern void gadget_ands_imm_32(void);
-extern void gadget_load8_imm_signed_fast(void);
-extern void gadget_load16_imm_signed_fast(void);
-extern void gadget_load32_imm_signed_fast(void);
-extern void gadget_load64_imm_signed_fast(void);
-extern void gadget_store8_imm_signed_fast(void);
-extern void gadget_store16_imm_signed_fast(void);
-extern void gadget_store32_imm_signed_fast(void);
-extern void gadget_store64_imm_signed_fast(void);
-extern void gadget_load64_reg_fast(void);
-extern void gadget_load32_reg_fast(void);
-extern void gadget_ldp64_imm_preidx_fast(void);
-extern void gadget_ldp64_imm_postidx_fast(void);
-extern void gadget_stp64_imm_preidx_fast(void);
-extern void gadget_stp64_imm_postidx_fast(void);
-extern void gadget_ldp64_imm_preidx_sp(void);
-extern void gadget_ldp64_imm_postidx_sp(void);
-extern void gadget_stp64_imm_preidx_sp(void);
-extern void gadget_stp64_imm_postidx_sp(void);
-extern void gadget_ldr64_imm_preidx_fast(void);
-extern void gadget_ldr64_imm_postidx_fast(void);
-extern void gadget_ldr32_imm_preidx_fast(void);
-extern void gadget_ldr32_imm_postidx_fast(void);
-extern void gadget_str64_imm_preidx_fast(void);
-extern void gadget_str64_imm_postidx_fast(void);
-extern void gadget_str32_imm_preidx_fast(void);
-extern void gadget_str32_imm_postidx_fast(void);
-extern void gadget_str64_xzr_imm_preidx_fast(void);
-extern void gadget_str64_xzr_imm_postidx_fast(void);
-extern void gadget_str32_xzr_imm_preidx_fast(void);
-extern void gadget_str32_xzr_imm_postidx_fast(void);
 
 // Per-condition bcond gadgets
 extern void gadget_bcond_eq(void);
@@ -194,6 +274,9 @@ extern void gadget_bcond_ge(void);
 extern void gadget_bcond_lt(void);
 extern void gadget_bcond_gt(void);
 extern void gadget_bcond_le(void);
+extern void gadget_bcond_fallthrough_internal(void);
+extern void gadget_bcond_taken_internal(void);
+extern void gadget_internal_continue(void);
 
 // Fused CMP-imm + B.cond gadgets (rd=31, CMP only sets flags)
 extern void gadget_fused_cmp_bcond_eq(void);
@@ -334,6 +417,10 @@ extern void gadget_scvtf_fixpt_gpr(void);     // SCVTF Sd/Dd, Wn/Xn, #fbits (sig
 extern void gadget_ucvtf_fixpt_gpr(void);     // UCVTF Sd/Dd, Wn/Xn, #fbits (unsigned int to FP fixed-point, GPR)
 extern void gadget_add_scalar_i64(void);      // ADD Dd, Dn, Dm (scalar 64-bit integer)
 extern void gadget_sub_scalar_i64(void);      // SUB Dd, Dn, Dm (scalar 64-bit integer)
+extern void gadget_sqadd_scalar(void);
+extern void gadget_uqadd_scalar(void);
+extern void gadget_sqsub_scalar(void);
+extern void gadget_uqsub_scalar(void);
 // FP vector three-same
 extern void gadget_fp_fadd_vec(void);
 extern void gadget_fp_fsub_vec(void);
@@ -486,7 +573,7 @@ extern void gadget_trn1_vec(void);         // TRN1 Vd, Vn, Vm (transpose even)
 extern void gadget_trn2_vec(void);         // TRN2 Vd, Vn, Vm (transpose odd)
 extern void gadget_zip1_vec(void);         // ZIP1 Vd, Vn, Vm (zip lower halves)
 extern void gadget_zip2_vec(void);         // ZIP2 Vd, Vn, Vm (zip upper halves)
-extern void gadget_rev16_vec(void);        // REV16 Vd, Vn (reverse bytes in 16-bit halfwords)
+extern void gadget_rev16_vec(void);        // REV16 Vd, Vn (reverse bytes in 16-bit elements)
 extern void gadget_rev32_vec(void);        // REV32 Vd, Vn (reverse bytes in 32-bit elements)
 extern void gadget_rev64_vec(void);        // REV64 Vd, Vn (reverse bytes in 64-bit elements)
 extern void gadget_rbit_vec(void);         // RBIT Vd.xB, Vn.xB (reverse bits in each byte)
@@ -555,9 +642,6 @@ extern void gadget_fcvtps_int_vec(void);   // FCVTPS (toward +inf, signed)
 extern void gadget_fcvtpu_int_vec(void);   // FCVTPU (toward +inf, unsigned)
 extern void gadget_fcvtas_int_vec(void);   // FCVTAS (ties away, signed)
 extern void gadget_fcvtau_int_vec(void);   // FCVTAU (ties away, unsigned)
-extern void gadget_fcvtn_vec(void);        // FCVTN/FCVTN2 (narrow: 4S->4H, 2D->2S)
-extern void gadget_fcvtl_vec(void);        // FCVTL/FCVTL2 (widen: 4H->4S, 2S->2D)
-extern void gadget_fcvtxn_vec(void);       // FCVTXN/FCVTXN2 (narrow 2D->2S, round to odd)
 extern void gadget_frintn_vec_vec(void);   // FRINTN (round to nearest, ties to even)
 extern void gadget_frinta_vec_vec(void);   // FRINTA (round to nearest, ties away)
 extern void gadget_frintp_vec_vec(void);   // FRINTP (round toward +inf)
@@ -565,6 +649,9 @@ extern void gadget_frintm_vec_vec(void);   // FRINTM (round toward -inf)
 extern void gadget_frintx_vec_vec(void);   // FRINTX (round to integral, exact)
 extern void gadget_frintz_vec_vec(void);   // FRINTZ (round toward zero)
 extern void gadget_frinti_vec_vec(void);   // FRINTI (round using FPCR rounding mode)
+extern void gadget_fcvtn_vec(void);        // FCVTN/FCVTN2 (narrow FP conversion)
+extern void gadget_fcvtl_vec(void);        // FCVTL/FCVTL2 (widen FP conversion)
+extern void gadget_fcvtxn_vec(void);       // FCVTXN/FCVTXN2 (round-to-odd narrow conversion)
 // Vector FP compare-with-zero
 extern void gadget_fcmeq_zero_vec(void);   // FCMEQ Vd, Vn, #0.0
 extern void gadget_fcmge_zero_vec(void);   // FCMGE Vd, Vn, #0.0
@@ -634,6 +721,8 @@ extern void gadget_fcmeq_scalar_zero(void); // FCMEQ Sd/Dd, Sn/Dn, #0.0 (FP scal
 extern void gadget_fcmle_scalar_zero(void); // FCMLE Sd/Dd, Sn/Dn, #0.0 (FP scalar compare <= 0)
 extern void gadget_fcmlt_scalar_zero(void); // FCMLT Sd/Dd, Sn/Dn, #0.0 (FP scalar compare < 0)
 extern void gadget_fp_dp1(void);           // FP single-source: FABS/FNEG/FSQRT/FRINT*/FCVT
+extern void gadget_fcvt_h_to_s_scalar(void); // FCVT Sd, Hn
+extern void gadget_fcvt_h_to_d_scalar(void); // FCVT Dd, Hn
 extern void gadget_fccmp_scalar(void);     // FCCMP/FCCMPE (conditional FP compare)
 extern void gadget_fcsel_scalar(void);     // FCSEL (conditional FP select)
 extern void gadget_fmadd_scalar(void);     // FMADD Fd, Fn, Fm, Fa
@@ -742,6 +831,7 @@ extern void gadget_msr_nzcv(void);
 extern void gadget_msr_fpcr(void);
 extern void gadget_msr_fpsr(void);
 extern void gadget_msr_daif(void);
+extern void gadget_dc_zva(void);
 
 // Byte reverse and bit manipulation gadgets
 extern void gadget_rev(void);
@@ -766,6 +856,8 @@ extern void gadget_rbit(void);
 #define SYSREG_ID_ID_AA64ZFR0_EL1 11
 #define SYSREG_ID_CNTVCT_EL0    12  // Virtual counter timer
 #define SYSREG_ID_CNTFRQ_EL0    13  // Counter frequency
+#define SYSREG_ID_MIDR_EL1      14  // Main ID Register
+#define SYSREG_ID_ZERO          15  // Known-readable feature/debug ID register with no advertised features
 
 // Memory gadgets
 extern void gadget_load64(void);
@@ -822,26 +914,32 @@ extern void gadget_writeback_addr(void);
 extern void gadget_atomic_rmw(void);
 extern void gadget_atomic_cas(void);
 extern void gadget_atomic_casp(void);
-extern void gadget_atomic_casp32(void);
 
-// Memory barrier (DMB ISH) for acquire/release semantics
+// Memory barrier/system-synchronization gadgets
 extern void gadget_dmb(void);
-extern void gadget_ic_ivau(void);          // IC IVAU: invalidate translated code for a page (SMC)
+extern void gadget_dsb(void);
+extern void gadget_isb(void);
+extern void gadget_clrex(void);
+extern void gadget_ic_ivau(void); // invalidate translated code for a page (SMC)
 
 // Load/store pair gadgets
 extern void gadget_ldp64(void);
 extern void gadget_ldp32(void);
+extern void gadget_ldpsw(void);
 extern void gadget_ldxp_c(void);
+extern void gadget_stxp_c(void);
 extern void gadget_stp64(void);
 extern void gadget_stp32(void);
 // Fused load/store pair with signed-offset addressing
 extern void gadget_ldp64_imm(void);
 extern void gadget_ldp32_imm(void);
+extern void gadget_ldpsw_imm(void);
 extern void gadget_stp64_imm(void);
 extern void gadget_stp32_imm(void);
 extern void gadget_ldp64_imm_fast(void);
 extern void gadget_stp64_imm_fast(void);
 extern void gadget_ldp32_imm_fast(void);
+extern void gadget_ldpsw_imm_fast(void);
 extern void gadget_stp32_imm_fast(void);
 // SP-relative fused load/store gadgets (rn==31, rd/rt!=31)
 extern void gadget_load64_sp_imm(void);
@@ -882,30 +980,40 @@ extern void gadget_fused_subs_reg_bcond_gt(void);
 extern void gadget_fused_subs_reg_bcond_le(void);
 
 static void gen(struct gen_state *state, unsigned long thing) {
-    assert(state->size <= state->capacity);
-    // Once the buffer has failed to grow, stop writing. The remaining gadgets
-    // for this instruction are dropped, but the block is discarded wholesale by
-    // fiber_block_compile(), so a half-emitted stream is never executed.
     if (state->oom)
         return;
+    assert(state->size <= state->capacity);
     if (state->size >= state->capacity) {
-        unsigned new_capacity = state->capacity * 2;
+        unsigned capacity = state->capacity * 2;
         struct fiber_block *new_block = realloc(state->block,
-                sizeof(*new_block) + new_capacity * sizeof(unsigned long));
+                sizeof(*new_block) + capacity * sizeof(unsigned long));
         if (new_block == NULL) {
-            // Aborting here killed the entire app -- every guest thread, plus
-            // the Swift UI side -- because one guest process asked for more
-            // memory than was available. Record the failure instead and let the
-            // compile fail; the run loop raises INT_GPF, which kills only the
-            // guest process that could not be compiled. [T-ish-jit-oom-abort]
             state->oom = true;
             return;
         }
-        state->capacity = new_capacity;
         state->block = new_block;
+        state->capacity = capacity;
     }
-    assert(state->size < state->capacity);
     state->block->code[state->size++] = thing;
+}
+
+static bool gen_record_internal_continue_patch(struct gen_state *state, unsigned patch_ip, unsigned target_ip) {
+    if (state->internal_continue_count >= GEN_INTERNAL_CONTINUE_MAX)
+        return false;
+    unsigned i = state->internal_continue_count++;
+    state->internal_continue_patch_ip[i] = patch_ip;
+    state->internal_continue_target_ip[i] = target_ip;
+    return true;
+}
+
+static bool gen_emit_internal_continue_record(struct gen_state *state, addr_t guest_pc) {
+    if (state->internal_continue_count >= GEN_INTERNAL_CONTINUE_MAX)
+        return false;
+    gen(state, (unsigned long) gadget_internal_continue);
+    gen(state, guest_pc);
+    unsigned patch_ip = state->size;
+    gen(state, 0);
+    return gen_record_internal_continue_patch(state, patch_ip, state->size);
 }
 
 // Generate interrupt and end the block
@@ -917,38 +1025,47 @@ static void gen_interrupt(struct gen_state *state, int interrupt_type) {
     gen(state, interrupt_type);
 }
 
-bool gen_start(addr_t addr, struct gen_state *state) {
+void gen_start(addr_t addr, struct gen_state *state) {
     state->capacity = FIBER_BLOCK_INITIAL_CAPACITY;
     state->size = 0;
     state->ip = addr;
     state->last_insn = 0;
     state->b_follow_depth = 0;
-    state->oom = false;
-    state->units = false;
     for (int i = 0; i <= 1; i++) {
         state->jump_ip[i] = 0;
     }
     state->block_patch_ip = 0;
+    state->internal_continue_count = 0;
+    state->internal_continue_used = 0;
+    state->internal_continue_segment_start = 0;
+    state->internal_continue_segment_budget = 0;
+    for (int i = 0; i < GEN_INTERNAL_CONTINUE_MAX; i++) {
+        state->internal_continue_patch_ip[i] = 0;
+        state->internal_continue_target_ip[i] = 0;
+    }
 
     struct fiber_block *block = malloc(sizeof(struct fiber_block) + state->capacity * sizeof(unsigned long));
-    if (block == NULL)
-        return false;
     state->block = block;
-    block->addr = addr;
+    state->oom = block == NULL;
+    if (block != NULL) {
+        block->addr = addr;
 #ifdef ISH_JIT
-    jit_block_init(block);
+        jit_block_init(block);
 #endif
-    return true;
+    }
 }
 
 void gen_end(struct gen_state *state) {
+    assert(!state->oom);
     struct fiber_block *block = state->block;
     for (int i = 0; i <= 1; i++) {
         if (state->jump_ip[i] != 0) {
             block->jump_ip[i] = &block->code[state->jump_ip[i]];
             block->old_jump_ip[i] = *block->jump_ip[i];
+            block->jump_ip_is_fake[i] = true;
         } else {
             block->jump_ip[i] = NULL;
+            block->jump_ip_is_fake[i] = false;
         }
 
         list_init(&block->jumps_from[i]);
@@ -956,6 +1073,10 @@ void gen_end(struct gen_state *state) {
     }
     if (state->block_patch_ip != 0) {
         block->code[state->block_patch_ip] = (unsigned long) block;
+    }
+    for (unsigned i = 0; i < state->internal_continue_count; i++) {
+        block->code[state->internal_continue_patch_ip[i]] =
+            (unsigned long) &block->code[state->internal_continue_target_ip[i]];
     }
     if (block->addr != state->ip)
         block->end_addr = state->ip - 1;
@@ -989,6 +1110,12 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn);
 static int gen_simd_fp(struct gen_state *state, uint32_t insn);
 
 extern volatile bool g_trace_highbits;
+extern bool asbestos_should_trace_guest_pc(addr_t pc);
+
+static void gen_trace_pc(struct gen_state *state) {
+    gen(state, (unsigned long)gadget_trace);
+    gen(state, (uint64_t)state->orig_ip);
+}
 
 static void gen_trace_highbits(struct gen_state *state) {
     gen(state, (unsigned long)gadget_check_highbits);
@@ -1007,93 +1134,22 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
     }
     state->last_insn = insn;
 
-#ifndef DISABLE_DECREF_FUSION
-    // Peephole: fuse CPython's inlined Py_DECREF fast path into one gadget.
-    // Pattern (refcnt Xr, object Xobj):
-    //   ldr  Xr, [Xobj]           ; r = obj->ob_refcnt  (imm offset 0)
-    //   tbnz Wr, #31, skip        ; immortal/negative → skip
-    //   sub  Xr, Xr, #1           ; r--
-    //   str  Xr, [Xobj]           ; write back
-    //   cbnz Xr, skip             ; still referenced → skip
-    // On match, emit one gadget_decref and consume all five instructions. This is
-    // the single hottest inlined pattern in _PyEval_EvalFrameDefault.
-    // Not for the JIT, whose units take at most two instructions.
-    if (!state->units &&
-        (insn & 0xffc00000) == 0xf9400000u &&         // LDR Xr, [Xobj, #imm]
-        ((insn >> 10) & 0xfff) == 0) {                // imm offset == 0
-        uint32_t r   = insn & 0x1f;
-        uint32_t obj = (insn >> 5) & 0x1f;
-        addr_t p2 = state->ip, p3, p4, p5;
-        uint32_t i2, i3, i4, i5;
-        p3 = p2;
-        if (arm64_read_insn(&p3, tlb, &i2)) { p4 = p3;
-        if (arm64_read_insn(&p4, tlb, &i3)) { p5 = p4;
-        if (arm64_read_insn(&p5, tlb, &i4)) { addr_t p6 = p5;
-        if (arm64_read_insn(&p6, tlb, &i5)) {
-            int tbnz_ok = (i2 & 0xfff8001f) == (0x37f80000u | r);   // tbnz Wr,#31,*
-            int sub_ok  = i3 == (0xd1000400u | (r << 5) | r);       // sub Xr,Xr,#1
-            int str_ok  = (i4 & 0xffc003ff) == (0xf9000000u | (obj << 5) | r) &&
-                          ((i4 >> 10) & 0xfff) == 0;                // str Xr,[Xobj]
-            int cbnz_ok = (i5 & 0xff00001f) == (0xb5000000u | r);   // cbnz Xr,*
-            if (tbnz_ok && sub_ok && str_ok && cbnz_ok) {
-                int64_t tbnz_off = arm64_sign_extend((int64_t)(((i2 >> 5) & 0x3fff)) << 2, 16);
-                addr_t skip = state->ip + tbnz_off;   // tbnz PC = state->ip (post-LDR)
-                addr_t dealloc = p5;                  // insn after cbnz (fallthrough)
-                extern void gadget_decref(void);
-                gen(state, (unsigned long) gadget_decref);
-                gen(state, obj);
-                gen(state, (unsigned long)(skip | (1ULL << 63)));
-                gen(state, (unsigned long)(dealloc | (1ULL << 63)));
-                state->ip = p6;                       // consumed ldr+tbnz+sub+str+cbnz
-                return 1;
-            }
-        }}}}
+    // Handle a small subset of SVE/SVE2 instructions (modeled as 128-bit vectors).
+    // Some PyPI musllinux aarch64 wheels contain unguarded SVE CNT* probes even
+    // though the guest does not advertise SVE. Model a conservative 128-bit VL
+    // so those probes can continue through baseline code paths.
+    // SVE CNTB/CNTH/CNTW/CNTD Xdn, pattern, MUL #imm
+    if ((insn & 0xff30e000) == 0x0420e000) {
+        uint32_t rd = insn & 0x1f;
+        uint32_t size = (insn >> 22) & 0x3; // 0=B, 1=H, 2=W, 3=D
+        uint32_t mul = ((insn >> 16) & 0xf) + 1;
+        uint32_t count = (16u >> size) * mul;
+        if (rd != 31) {
+            gen(state, (unsigned long) gadget_movz);
+            gen(state, rd | ((uint64_t)count << 16) | (1ULL << 32));
+        }
+        return 1;
     }
-#endif
-
-#ifndef DISABLE_INCREF_FUSION
-    // Peephole: fuse CPython's inlined Py_INCREF fast path into one gadget.
-    // Pattern (32-bit refcnt Wr, object Xobj):
-    //   ldr  Wr, [Xobj]           ; r = obj->ob_refcnt (low 32 bits, imm 0)
-    //   adds Wr, Wr, #1           ; r++, set flags
-    //   b.eq skip                 ; overflow (immortal marker) → don't write back
-    //   str  Wr, [Xobj]           ; write back
-    // The b.eq target is the instruction right after the str, so BOTH paths fall
-    // through to the next opcode — no branch out of the block. This is the LOAD_FAST
-    // / dup-ref hot path, dual of DECREF but with no dealloc branch (always fast).
-    // Not for the JIT, whose units take at most two instructions.
-    if (!state->units &&
-        (insn & 0xffc00000) == 0xb9400000u &&         // LDR Wr, [Xobj, #imm]
-        ((insn >> 10) & 0xfff) == 0) {                // imm offset == 0
-        uint32_t r   = insn & 0x1f;
-        uint32_t obj = (insn >> 5) & 0x1f;
-        addr_t q2 = state->ip, q3, q4;
-        uint32_t j2, j3, j4;
-        q3 = q2;
-        if (arm64_read_insn(&q3, tlb, &j2)) { q4 = q3;
-        if (arm64_read_insn(&q4, tlb, &j3)) { addr_t q5 = q4;
-        if (arm64_read_insn(&q5, tlb, &j4)) {
-            int adds_ok = j2 == (0x31000400u | (r << 5) | r);       // adds Wr,Wr,#1
-            int beq_ok  = (j3 & 0xff00001f) == 0x54000000u;         // b.eq skip
-            int str_ok  = (j4 & 0xffc003ff) == (0xb9000000u | (obj << 5) | r) &&
-                          ((j4 >> 10) & 0xfff) == 0;                // str Wr,[Xobj]
-            // The b.eq must target the instruction just after the str (fall-through
-            // for both paths). b.eq imm19 is at q3's PC = state->ip+4.
-            int64_t beq_off = arm64_sign_extend((int64_t)(((j3 >> 5) & 0x7ffff)) << 2, 21);
-            addr_t beq_target = (state->ip + 4) + beq_off;
-            addr_t after_str = q5;   // instruction after the str (fall-through)
-            if (adds_ok && beq_ok && str_ok && beq_target == after_str) {
-                extern void gadget_incref(void);
-                gen(state, (unsigned long) gadget_incref);
-                gen(state, obj);
-                state->ip = q5;      // consumed ldr+adds+b.eq+str
-                return 1;
-            }
-        }}}
-    }
-#endif
-
-    // Handle a small subset of SVE/SVE2 instructions (modeled as 128-bit vectors)
     // SVE EOR Zd.D, Zn.D, Zm.D
     if ((insn & 0xffe0fc00) == 0x04a03000) {
         uint32_t rd = insn & 0x1f;
@@ -1139,6 +1195,8 @@ int gen_step(struct gen_state *state, struct tlb *tlb) {
             result = 0; break;
     }
 
+    if (result == 1 && asbestos_should_trace_guest_pc(state->orig_ip))
+        gen_trace_pc(state);
     if (result == 1 && g_trace_highbits)
         gen_trace_highbits(state);
 
@@ -1238,11 +1296,6 @@ static void *fused_cmp32_bcond_gadgets[14];
 static void *fused_subs32_bcond_gadgets[14];
 static void *fused_cmp_reg_bcond_gadgets[14];
 static void *fused_subs_reg_bcond_gadgets[14];
-// AND_imm + CMP_imm + B.cond — 14-slot table indexed by condition.
-// Slots for mi/pl/vs/vc are NULL because emitting fused gadgets for them
-// changes meaning when the AND result drives N/V (signed comparison) —
-// keep those as the unfused 2-gadget path.
-static void *fused_and_cmp32_bcond_gadgets[14];
 static bool fused_bcond_tables_init = false;
 
 static void init_fused_bcond_tables(void) {
@@ -1333,27 +1386,6 @@ static void init_fused_bcond_tables(void) {
     fused_subs_reg_bcond_gadgets[11] = gadget_fused_subs_reg_bcond_lt;
     fused_subs_reg_bcond_gadgets[12] = gadget_fused_subs_reg_bcond_gt;
     fused_subs_reg_bcond_gadgets[13] = gadget_fused_subs_reg_bcond_le;
-    // 32-bit AND_imm + CMP_imm + B.cond (subset of conditions)
-    extern void gadget_fused_and_cmp32_bcond_eq(void);
-    extern void gadget_fused_and_cmp32_bcond_ne(void);
-    extern void gadget_fused_and_cmp32_bcond_cs(void);
-    extern void gadget_fused_and_cmp32_bcond_cc(void);
-    extern void gadget_fused_and_cmp32_bcond_hi(void);
-    extern void gadget_fused_and_cmp32_bcond_ls(void);
-    extern void gadget_fused_and_cmp32_bcond_ge(void);
-    extern void gadget_fused_and_cmp32_bcond_lt(void);
-    extern void gadget_fused_and_cmp32_bcond_gt(void);
-    extern void gadget_fused_and_cmp32_bcond_le(void);
-    fused_and_cmp32_bcond_gadgets[0]  = gadget_fused_and_cmp32_bcond_eq;
-    fused_and_cmp32_bcond_gadgets[1]  = gadget_fused_and_cmp32_bcond_ne;
-    fused_and_cmp32_bcond_gadgets[2]  = gadget_fused_and_cmp32_bcond_cs;
-    fused_and_cmp32_bcond_gadgets[3]  = gadget_fused_and_cmp32_bcond_cc;
-    fused_and_cmp32_bcond_gadgets[8]  = gadget_fused_and_cmp32_bcond_hi;
-    fused_and_cmp32_bcond_gadgets[9]  = gadget_fused_and_cmp32_bcond_ls;
-    fused_and_cmp32_bcond_gadgets[10] = gadget_fused_and_cmp32_bcond_ge;
-    fused_and_cmp32_bcond_gadgets[11] = gadget_fused_and_cmp32_bcond_lt;
-    fused_and_cmp32_bcond_gadgets[12] = gadget_fused_and_cmp32_bcond_gt;
-    fused_and_cmp32_bcond_gadgets[13] = gadget_fused_and_cmp32_bcond_le;
     fused_bcond_tables_init = true;
 }
 
@@ -1385,10 +1417,12 @@ static int try_fuse_subs_bcond(struct gen_state *state, uint32_t sf, uint32_t rd
 
     if (rd == 31) {
         // CMP: no result register, only flags
+        ARM64_FUSION_STAT_INC(arm64_fusion_cmp_bcond_count);
         gen(state, (unsigned long)(sf ? fused_cmp_bcond_gadgets[cond] : fused_cmp32_bcond_gadgets[cond]));
         gen(state, rn | ((uint64_t)imm12 << 8));
     } else {
         // SUBS: result register + flags
+        ARM64_FUSION_STAT_INC(arm64_fusion_subs_bcond_count);
         gen(state, (unsigned long)(sf ? fused_subs_bcond_gadgets[cond] : fused_subs32_bcond_gadgets[cond]));
         gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
     }
@@ -1425,13 +1459,575 @@ static int try_fuse_subs_reg_bcond(struct gen_state *state, uint32_t rd, uint32_
 
     if (rd == 31) {
         // CMP reg: no result, only flags
+        ARM64_FUSION_STAT_INC(arm64_fusion_cmp_bcond_count);
         gen(state, (unsigned long)fused_cmp_reg_bcond_gadgets[cond]);
         gen(state, rn | (rm << 8));
     } else {
         // SUBS reg: result + flags
+        ARM64_FUSION_STAT_INC(arm64_fusion_subs_bcond_count);
         gen(state, (unsigned long)fused_subs_reg_bcond_gadgets[cond]);
         gen(state, rd | (rn << 8) | (rm << 16));
     }
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+/*
+ * Try to fuse ADD/SUB immediate with a following CBZ/CBNZ of the result.
+ * This is a pure register/control-flow peephole: it writes the ADD/SUB result,
+ * tests that same architectural register, and ends the block at the branch.
+ */
+static int try_fuse_addsub_cbz(struct gen_state *state, uint32_t sf, uint32_t op,
+                               uint32_t rd, uint32_t rn, uint32_t imm12) {
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    uint32_t test_sf = (next_insn >> 31) & 1;
+    uint32_t rt = next_insn & 0x1f;
+    if (rt != rd || rt == 31)
+        return -1;
+
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = (state->ip - 4) + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_cbz_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_addsub_cbnz : gadget_fused_addsub_cbz));
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)sf << 29) | ((uint64_t)test_sf << 30));
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+static bool arm64_decode_int_unsigned_imm_ldst(uint32_t insn, bool *is_load,
+                                                bool *sign_extend, uint32_t *rn,
+                                                uint32_t *rt, uint32_t *size) {
+    if ((insn & 0x3b000000) != 0x39000000)
+        return false;
+    uint32_t V = (insn >> 26) & 1;
+    if (V)
+        return false;
+    uint32_t opc = (insn >> 22) & 0x3;
+    uint32_t decoded_size = (insn >> 30) & 0x3;
+    if (decoded_size == 3 && opc == 2) // PRFM
+        return false;
+    *is_load = (opc & 1) == 1 || (opc & 2) == 2;
+    *sign_extend = (opc & 2) != 0;
+    *rn = (insn >> 5) & 0x1f;
+    *rt = insn & 0x1f;
+    *size = decoded_size;
+    return true;
+}
+
+static void count_addsub_ldst_candidates(struct gen_state *state, uint32_t rd) {
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return;
+    if (mem_rn != rd || mem_rt == 31)
+        return;
+
+    if (is_load)
+        ARM64_FUSION_STAT_INC(arm64_fusion_addsub_ldr_candidate_count);
+    else
+        ARM64_FUSION_STAT_INC(arm64_fusion_addsub_str_candidate_count);
+}
+
+static int try_fuse_addsub_ldr64(struct gen_state *state, uint32_t op, uint32_t rd,
+                                 uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (!is_load || sign_extend || mem_size != 3 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t ldr_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t ldr_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_ldr64_count);
+    gen(state, (unsigned long)gadget_fused_addsub_ldr64_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)ldr_imm12 << 40));
+    gen(state, (unsigned long)ldr_pc);
+    return 1;
+}
+
+static int try_fuse_addsub_ldr32(struct gen_state *state, uint32_t op, uint32_t rd,
+                                 uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (!is_load || sign_extend || mem_size != 2 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t ldr_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t ldr_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_ldr32_count);
+    gen(state, (unsigned long)gadget_fused_addsub_ldr32_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)ldr_imm12 << 40));
+    gen(state, (unsigned long)ldr_pc);
+    return 1;
+}
+
+static int try_fuse_addsub_ldr16(struct gen_state *state, uint32_t op, uint32_t rd,
+                                 uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (!is_load || sign_extend || mem_size != 1 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t ldr_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t ldr_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_ldr16_count);
+    gen(state, (unsigned long)gadget_fused_addsub_ldr16_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)ldr_imm12 << 40));
+    gen(state, (unsigned long)ldr_pc);
+    return 1;
+}
+
+static int try_fuse_addsub_ldr8(struct gen_state *state, uint32_t op, uint32_t rd,
+                                uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (!is_load || sign_extend || mem_size != 0 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t ldr_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t ldr_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_ldr8_count);
+    gen(state, (unsigned long)gadget_fused_addsub_ldr8_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)ldr_imm12 << 40));
+    gen(state, (unsigned long)ldr_pc);
+    return 1;
+}
+
+static int try_fuse_addsub_str64(struct gen_state *state, uint32_t op, uint32_t rd,
+                                 uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (is_load || sign_extend || mem_size != 3 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t str_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t str_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_str64_count);
+    gen(state, (unsigned long)gadget_fused_addsub_str64_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)str_imm12 << 40));
+    gen(state, (unsigned long)str_pc);
+    return 1;
+}
+
+static int try_fuse_addsub_str32(struct gen_state *state, uint32_t op, uint32_t rd,
+                                 uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (is_load || sign_extend || mem_size != 2 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t str_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t str_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_str32_count);
+    gen(state, (unsigned long)gadget_fused_addsub_str32_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)str_imm12 << 40));
+    gen(state, (unsigned long)str_pc);
+    return 1;
+}
+
+static int try_fuse_addsub_str16(struct gen_state *state, uint32_t op, uint32_t rd,
+                                 uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (is_load || sign_extend || mem_size != 1 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t str_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t str_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_str16_count);
+    gen(state, (unsigned long)gadget_fused_addsub_str16_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)str_imm12 << 40));
+    gen(state, (unsigned long)str_pc);
+    return 1;
+}
+
+static int try_fuse_addsub_str8(struct gen_state *state, uint32_t op, uint32_t rd,
+                                uint32_t rn, uint32_t imm12) {
+    if (PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+
+    bool is_load, sign_extend;
+    uint32_t mem_rn, mem_rt, mem_size;
+    if (!arm64_decode_int_unsigned_imm_ldst(next_insn, &is_load, &sign_extend, &mem_rn, &mem_rt, &mem_size))
+        return -1;
+    if (is_load || sign_extend || mem_size != 0 || mem_rn != rd || mem_rt == 31)
+        return -1;
+
+    uint32_t str_imm12 = (next_insn >> 10) & 0xfff;
+    addr_t str_pc = state->ip;
+    state->ip += 4;
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_addsub_str8_count);
+    gen(state, (unsigned long)gadget_fused_addsub_str8_imm);
+    gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16) |
+               ((uint64_t)op << 28) | ((uint64_t)mem_rt << 32) |
+               ((uint64_t)str_imm12 << 40));
+    gen(state, (unsigned long)str_pc);
+    return 1;
+}
+
+static void count_ldr_cbz_candidate(struct gen_state *state, uint32_t rn, uint32_t rt,
+                                     uint32_t size, bool sign_extend) {
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return;
+    if ((next_insn & 0x1f) != rt || rt == 31)
+        return;
+    ARM64_FUSION_STAT_INC(arm64_fusion_ldr_cbz_candidate_count);
+    if (size == 3 && !sign_extend && ((next_insn >> 31) & 1)) {
+        ARM64_FUSION_STAT_INC(arm64_fusion_ldr64_cbz64_candidate_count);
+        if (rn == 31)
+            ARM64_FUSION_STAT_INC(arm64_fusion_ldr64_sp_cbz64_candidate_count);
+    }
+    if (size == 2 && sign_extend)
+        ARM64_FUSION_STAT_INC(arm64_fusion_ldr32_sx_cbz64_candidate_count);
+    if (size == 1 && sign_extend)
+        ARM64_FUSION_STAT_INC(arm64_fusion_ldr16_sx_cbz_candidate_count);
+    if (size == 0 && sign_extend)
+        ARM64_FUSION_STAT_INC(arm64_fusion_ldr8_sx_cbz_candidate_count);
+}
+
+static int try_fuse_ldr64_cbz64(struct gen_state *state, uint32_t rn, uint32_t rt, uint32_t imm12) {
+    if (rn == 31 || rt == 31 || PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+    if ((next_insn & 0x1f) != rt || ((next_insn >> 31) & 1) == 0)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    addr_t cbz_pc = state->ip;
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = cbz_pc + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_ldr64_cbz64_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_ldr64_cbnz_imm : gadget_fused_ldr64_cbz_imm));
+    gen(state, rt | (rn << 8) | ((uint64_t)imm12 << 16));
+    gen(state, state->orig_ip);
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+static int try_fuse_ldr64_sp_cbz64(struct gen_state *state, uint32_t rn, uint32_t rt, uint32_t imm12) {
+    if (rn != 31 || rt == 31 || PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+    if ((next_insn & 0x1f) != rt || ((next_insn >> 31) & 1) == 0)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    addr_t cbz_pc = state->ip;
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = cbz_pc + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_ldr64_sp_cbz64_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_ldr64_sp_cbnz_imm : gadget_fused_ldr64_sp_cbz_imm));
+    gen(state, rt | ((uint64_t)imm12 << 16));
+    gen(state, state->orig_ip);
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+static int try_fuse_ldr32_sx_cbz64(struct gen_state *state, uint32_t rn, uint32_t rt, uint32_t imm12) {
+    if (rt == 31 || PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+    if ((next_insn & 0x1f) != rt)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    addr_t cbz_pc = state->ip;
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = cbz_pc + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_ldr32_sx_cbz64_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_ldr32_sx_cbnz_imm : gadget_fused_ldr32_sx_cbz_imm));
+    gen(state, rt | (rn << 8) | ((uint64_t)imm12 << 16));
+    gen(state, state->orig_ip);
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+static int try_fuse_ldr32_cbz32(struct gen_state *state, uint32_t rn, uint32_t rt, uint32_t imm12) {
+    if (rt == 31 || PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+    if ((next_insn & 0x1f) != rt || ((next_insn >> 31) & 1) != 0)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    addr_t cbz_pc = state->ip;
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = cbz_pc + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_ldr32_cbz32_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_ldr32_cbnz_imm : gadget_fused_ldr32_cbz_imm));
+    gen(state, rt | (rn << 8) | ((uint64_t)imm12 << 16));
+    gen(state, state->orig_ip);
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+static int try_fuse_ldr_sx_cbz(struct gen_state *state, uint32_t rn, uint32_t rt,
+                                uint32_t imm12, uint32_t size, bool extend64) {
+    if (rt == 31 || PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+    if (size > 1)
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+    if ((next_insn & 0x1f) != rt)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    addr_t cbz_pc = state->ip;
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = cbz_pc + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    if (size == 1)
+        ARM64_FUSION_STAT_INC(arm64_fusion_ldr16_sx_cbz_count);
+    else
+        ARM64_FUSION_STAT_INC(arm64_fusion_ldr8_sx_cbz_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_ldr_sx_cbnz_imm : gadget_fused_ldr_sx_cbz_imm));
+    gen(state, rt | (rn << 8) | ((uint64_t)imm12 << 16) | ((uint64_t)size << 28) | ((uint64_t)extend64 << 29));
+    gen(state, state->orig_ip);
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+static int try_fuse_ldr16_cbz32(struct gen_state *state, uint32_t rn, uint32_t rt, uint32_t imm12) {
+    if (rt == 31 || PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+    if ((next_insn & 0x1f) != rt || ((next_insn >> 31) & 1) != 0)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    addr_t cbz_pc = state->ip;
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = cbz_pc + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_ldr16_cbz32_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_ldr16_cbnz_imm : gadget_fused_ldr16_cbz_imm));
+    gen(state, rt | (rn << 8) | ((uint64_t)imm12 << 16));
+    gen(state, state->orig_ip);
+    gen(state, fake_target);
+    gen(state, fake_fallthrough);
+    state->jump_ip[0] = state->size - 2;
+    state->jump_ip[1] = state->size - 1;
+    return 0;
+}
+
+static int try_fuse_ldr8_cbz32(struct gen_state *state, uint32_t rn, uint32_t rt, uint32_t imm12) {
+    if (rt == 31 || PAGE(state->orig_ip) != PAGE(state->ip))
+        return -1;
+
+    uint32_t next_insn;
+    if (!gen_peek_next_insn(state, &next_insn))
+        return -1;
+    if ((next_insn & 0x7e000000) != 0x34000000)
+        return -1;
+    if ((next_insn & 0x1f) != rt || ((next_insn >> 31) & 1) != 0)
+        return -1;
+
+    bool is_cbnz = (next_insn >> 24) & 1;
+    addr_t cbz_pc = state->ip;
+    state->ip += 4;
+
+    int64_t offset = arm64_branch_imm19(next_insn);
+    addr_t target = cbz_pc + offset;
+    unsigned long fake_target = (unsigned long)target | (1UL << 63);
+    unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
+
+    ARM64_FUSION_STAT_INC(arm64_fusion_ldr8_cbz32_count);
+    gen(state, (unsigned long)(is_cbnz ? gadget_fused_ldr8_cbnz_imm : gadget_fused_ldr8_cbz_imm));
+    gen(state, rt | (rn << 8) | ((uint64_t)imm12 << 16));
+    gen(state, state->orig_ip);
     gen(state, fake_target);
     gen(state, fake_fallthrough);
     state->jump_ip[0] = state->size - 2;
@@ -1473,6 +2069,7 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                         // Param 1: ldr_rt[0:4] | rd[5:9] | ldr_offset[16:31]
                         // Param 2: adrp_target (32-bit, zero-extended)
                         state->ip += 4;
+                        ARM64_FUSION_STAT_INC(arm64_fusion_adrp_ldr64_count);
                         gen(state, (unsigned long) gadget_fused_adrp_ldr64);
                         gen(state, ldr_rt | ((uint64_t)rd << 5) | ((uint64_t)ldr_offset << 16));
                         gen(state, target & 0xffffffffffffULL);
@@ -1487,9 +2084,17 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
                     uint32_t add_imm12 = (next >> 10) & 0xfff;
                     if (add_rn == rd && add_rd == rd) {
                         state->ip += 4;
-                        gen(state, (unsigned long) gadget_fused_adrp_add);
-                        gen(state, rd | ((uint64_t)add_imm12 << 8));
-                        gen(state, target & 0xffffffffffffULL);
+                        ARM64_FUSION_STAT_INC(arm64_fusion_adrp_add_count);
+                        // The existing fused gadget masks the sum to 48 bits.
+                        // Fold exactly that operation at compile time and use
+                        // ADR's existing packed-address stream: two words, not
+                        // three, with no runtime addition/intermediate write.
+                        // Still consume both guest instructions: jit_step_end
+                        // derives n=2 from the eight-byte ip advance, independent
+                        // of the gadget stream size (and rejects unit overflow).
+                        uint64_t address = (target + add_imm12) & 0xffffffffffffULL;
+                        gen(state, (unsigned long) gadget_adr);
+                        gen(state, rd | (address << 8));
                         return 1;
                     }
                 }
@@ -1523,29 +2128,56 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
             if (fused == 0) return 0;  // fused and block ended
         }
 
+        // Try ADD/SUB imm + CBZ/CBNZ of the result before the single-insn fast path.
+        if (!sh && !S && rd != 31 && rn != 31) {
+            int fused = try_fuse_addsub_cbz(state, sf, op, rd, rn, imm12);
+            if (fused == 0) return 0;  // fused and block ended
+            count_addsub_ldst_candidates(state, rd);
+            if (sf && try_fuse_addsub_ldr64(state, op, rd, rn, imm12) == 1)
+                return 1;
+            if (sf && try_fuse_addsub_ldr32(state, op, rd, rn, imm12) == 1)
+                return 1;
+            if (sf && try_fuse_addsub_ldr16(state, op, rd, rn, imm12) == 1)
+                return 1;
+            if (sf && try_fuse_addsub_ldr8(state, op, rd, rn, imm12) == 1)
+                return 1;
+            if (sf && try_fuse_addsub_str64(state, op, rd, rn, imm12) == 1)
+                return 1;
+            if (sf && try_fuse_addsub_str32(state, op, rd, rn, imm12) == 1)
+                return 1;
+            if (sf && try_fuse_addsub_str16(state, op, rd, rn, imm12) == 1)
+                return 1;
+            if (sf && try_fuse_addsub_str8(state, op, rd, rn, imm12) == 1)
+                return 1;
+        }
+
         // Try specialized 64-bit fast paths (no SP/XZR source)
         bool can_specialize_imm = sf && !sh && rn != 31;
         bool can_specialize_imm_sh = sf && sh && rn != 31;
         if (can_specialize_imm && S) {
             // ADDS/SUBS imm 64-bit (rd=31 allowed for CMP/CMN)
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_subs_imm_64 : gadget_adds_imm_64));
             gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
             return 1;
         }
         if (can_specialize_imm_sh && S) {
             // ADDS/SUBS imm 64-bit with LSL#12 (rd=31 allowed for CMP/CMN)
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_subs_imm_64_sh : gadget_adds_imm_64_sh));
             gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
             return 1;
         }
         if (can_specialize_imm && !S && rd != 31) {
             // ADD/SUB imm 64-bit, no flags, no SP
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_sub_imm_64 : gadget_add_imm_64));
             gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
             return 1;
         }
         if (can_specialize_imm_sh && !S && rd != 31) {
             // ADD/SUB imm 64-bit with LSL#12, no flags, no SP
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_sub_imm_64_sh : gadget_add_imm_64_sh));
             gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
             return 1;
@@ -1555,12 +2187,14 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
         bool can_specialize_32 = !sf && !sh && rn != 31;
         if (can_specialize_32 && S) {
             // ADDS/SUBS imm 32-bit (rd=31 allowed for CMP/CMN)
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_subs_imm_32 : gadget_adds_imm_32));
             gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
             return 1;
         }
         if (can_specialize_32 && !S && rd != 31) {
             // ADD/SUB imm 32-bit, no flags, no SP
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_sub_imm_32 : gadget_add_imm_32));
             gen(state, rd | (rn << 8) | ((uint64_t)imm12 << 16));
             return 1;
@@ -1568,6 +2202,7 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
 
         // SP-source specialization: ADD/SUB Xd, SP, #imm (sf=1, S=0, sh=0, rn==31, rd!=31)
         if (sf && !sh && rn == 31 && !S && rd != 31) {
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_sub_imm_sp_src_64 : gadget_add_imm_sp_src_64));
             gen(state, rd | ((uint64_t)imm12 << 16));
             return 1;
@@ -1614,70 +2249,6 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
         if (!decode_bitmask_imm(N, imms, immr, sf, &imm)) {
             gen_interrupt(state, INT_UNDEFINED);
             return 0;
-        }
-
-        // 3-instruction peephole: AND wd, wn, #mask  +  CMP wd, #imm12  +  B.cond
-        // Most common pair across CPython workloads (~4.5% of dispatches).
-        // Conditions: 32-bit (sf=0), opc=0, rn!=31, rd!=31, follow-up CMP wd,#imm12
-        // (sf=0, op=1, S=1, rd=31), follow-up B.cond with cond ∈ supported set.
-        // Not for the JIT, whose units take at most two instructions.
-        if (opc == 0 && !sf && rn != 31 && rd != 31 && !state->units) {
-            uint32_t cmp_insn, br_insn;
-            if (gen_peek_next_insn(state, &cmp_insn)) {
-                // CMP Wn, #imm12: SUBS WZR, Wn, #imm12  (32-bit, op=1, S=1, sh=0, rd=31, rn=rd_of_AND)
-                // Encoding: 0 1 1 1 0 0 0 1 0 sh imm12 Rn Rd  → sf=0, op=1, S=1, opc_top=10001 → 0x71000000
-                if ((cmp_insn & 0xff800000) == 0x71000000) {
-                    uint32_t cmp_sh = (cmp_insn >> 22) & 1;
-                    uint32_t cmp_rd = cmp_insn & 0x1f;
-                    uint32_t cmp_rn = (cmp_insn >> 5) & 0x1f;
-                    uint32_t cmp_imm = (cmp_insn >> 10) & 0xfff;
-                    if (!cmp_sh && cmp_rd == 31 && cmp_rn == rd) {
-                        // Peek 2nd insn (B.cond)
-                        addr_t br_ip = state->ip + 4;
-                        if (tlb_read(state->tlb, br_ip, &br_insn, sizeof(br_insn)) &&
-                            (br_insn & 0xff000010) == 0x54000000) {
-                            uint32_t cond = br_insn & 0xf;
-                            init_fused_bcond_tables();
-                            void *g = (cond < 14) ? fused_and_cmp32_bcond_gadgets[cond] : NULL;
-                            if (g != NULL) {
-                                int64_t br_off = arm64_branch_imm19(br_insn);
-                                addr_t target = br_ip + br_off;
-                                addr_t ft_addr = state->ip + 8;
-                                unsigned long fake_target      = (unsigned long)target | (1UL << 63);
-                                unsigned long fake_fallthrough = (unsigned long)ft_addr | (1UL << 63);
-                                state->ip += 8;  // consume CMP + B.cond
-                                gen(state, (unsigned long) g);
-                                gen(state, (uint64_t)rd | ((uint64_t)rn << 5) | ((uint64_t)cmp_imm << 10));
-                                gen(state, imm & 0xffffffffULL);  // 32-bit AND mask
-                                gen(state, fake_target);
-                                gen(state, fake_fallthrough);
-                                state->jump_ip[0] = state->size - 2;
-                                state->jump_ip[1] = state->size - 1;
-                                return 0;  // block ended (branch)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fast path: AND immediate, no flag setting (opc=0), rn != 31, rd != 31.
-        // Hot for PyObject tag/flag bit masking. ~30 → ~10 inline insns.
-        if (opc == 0 && rn != 31 && rd != 31) {
-            gen(state, (unsigned long)(sf ? gadget_and_imm_64_simple : gadget_and_imm_32_simple));
-            gen(state, rd | ((uint64_t)rn << 8));
-            gen(state, imm);
-            return 1;
-        }
-
-        // Fast path: ANDS immediate (opc=3, flag-setting), rn != 31.
-        // rd=31 (TST instruction) is allowed and handled inside the gadget.
-        // Common in CPython tag-bit tests: `if (Py_TYPE(o)->tp_flags & Py_TPFLAGS_X)`.
-        if (opc == 3 && rn != 31) {
-            gen(state, (unsigned long)(sf ? gadget_ands_imm_64 : gadget_ands_imm_32));
-            gen(state, rd | ((uint64_t)rn << 8));
-            gen(state, imm);
-            return 1;
         }
 
         void *gadget;
@@ -1742,38 +2313,6 @@ static int gen_dp_imm(struct gen_state *state, uint32_t insn) {
         uint64_t fused_param = immr | (imms << 8) | ((uint64_t)sf << 16)
                               | ((uint64_t)rn << 20) | ((uint64_t)rd << 28);
         bool can_fuse = (rn != 31 && rd != 31 && opc != 1);
-
-        // Recognize LSL/LSR/ASR immediate aliases of UBFM/SBFM and emit a
-        // single-instruction gadget instead of the generic bitfield extractor.
-        // ARM ARM aliases:
-        //   LSL Rd, Rn, #s : UBFM imms = size-1-s, immr = (-s) mod size, imms<immr-1
-        //   LSR Rd, Rn, #s : UBFM imms = size-1, immr = s
-        //   ASR Rd, Rn, #s : SBFM imms = size-1, immr = s
-        if (can_fuse) {
-            uint32_t size = sf ? 64 : 32;
-            uint32_t shift_pkt = ((uint64_t)rd) | ((uint64_t)rn << 8);
-            // LSR / ASR: imms == size-1
-            if (imms == size - 1) {
-                if (opc == 2) {  // UBFM → LSR
-                    gen(state, (unsigned long)(sf ? gadget_lsr_imm_64 : gadget_lsr_imm_32));
-                    gen(state, shift_pkt | ((uint64_t)immr << 16));
-                    return 1;
-                }
-                if (opc == 0) {  // SBFM → ASR
-                    gen(state, (unsigned long)(sf ? gadget_asr_imm_64 : gadget_asr_imm_32));
-                    gen(state, shift_pkt | ((uint64_t)immr << 16));
-                    return 1;
-                }
-            }
-            // LSL #s alias: UBFM with immr = size-s, imms = size-1-s, i.e. immr == imms+1
-            // Excludes shift==0 (which would have immr=0,imms=-1 — never encoded).
-            if (opc == 2 && immr == imms + 1 && immr <= size - 1) {
-                uint32_t shift = size - immr;
-                gen(state, (unsigned long)(sf ? gadget_lsl_imm_64 : gadget_lsl_imm_32));
-                gen(state, shift_pkt | ((uint64_t)shift << 16));
-                return 1;
-            }
-        }
 
         // Handle SBFM (opc=0) and UBFM (opc=2) with fused fast path
         if (opc == 0) {
@@ -1936,6 +2475,53 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             gen(state, (unsigned long) gadget_branch);
             gen(state, fake_target);
             state->jump_ip[0] = state->size - 1;
+        } else if (arm64_internal_continue_enabled && !state->internal_continue_used &&
+                   state->internal_continue_count + 2 <= GEN_INTERNAL_CONTINUE_MAX &&
+                   PAGE(state->ip) == PAGE(state->block->addr) &&
+                   ((arm64_internal_continue_taken_enabled && PAGE(target) == PAGE(state->block->addr) &&
+                     target > state->ip && target - state->ip <= 8) || target < state->ip)) {
+            if (arm64_internal_continue_taken_enabled && PAGE(target) == PAGE(state->block->addr) && target > state->ip && target - state->ip <= 8) {
+                // Phase 3B second prototype: taken edge continues through a
+                // private internal-continue record; fallthrough exits normally.
+                // The only public chain slot remains the external fake fallthrough.
+                gen(state, (unsigned long) gadget_bcond_taken_internal);
+                gen(state, cond);
+                unsigned internal_patch_ip = state->size;
+                gen(state, 0);
+                gen(state, fake_fallthrough);
+                state->jump_ip[0] = state->size - 1;  // external fallthrough
+                unsigned internal_continue_ip = state->size;
+                if (!gen_record_internal_continue_patch(state, internal_patch_ip, internal_continue_ip) ||
+                        !gen_emit_internal_continue_record(state, target)) {
+                    abort();
+                }
+                ARM64_INTERNAL_CONTINUE_STAT_INC(arm64_internal_continue_bcond_taken_count);
+                state->internal_continue_used = 1;
+                state->internal_continue_segment_start = target;
+                state->internal_continue_segment_budget = GEN_INTERNAL_CONTINUE_BUDGET_INSNS;
+                state->ip = target;
+                return 1;
+            }
+
+            // Phase 3B first prototype: taken edge exits normally; fallthrough
+            // continues through a private internal-continue record. The only
+            // public chain slot remains the external fake target.
+            gen(state, (unsigned long) gadget_bcond_fallthrough_internal);
+            gen(state, cond);
+            gen(state, fake_target);
+            state->jump_ip[0] = state->size - 1;  // external taken target
+            unsigned internal_patch_ip = state->size;
+            gen(state, 0);
+            unsigned internal_continue_ip = state->size;
+            if (!gen_record_internal_continue_patch(state, internal_patch_ip, internal_continue_ip) ||
+                    !gen_emit_internal_continue_record(state, state->ip)) {
+                abort();
+            }
+            ARM64_INTERNAL_CONTINUE_STAT_INC(arm64_internal_continue_bcond_fallthrough_count);
+            state->internal_continue_used = 1;
+            state->internal_continue_segment_start = state->ip;
+            state->internal_continue_segment_budget = GEN_INTERNAL_CONTINUE_BUDGET_INSNS;
+            return 1;
         } else {
             // Per-condition gadget: code stream is [gadget][target][fallthrough]
             gen(state, (unsigned long) bcond_gadgets[cond]);
@@ -1958,27 +2544,76 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         unsigned long fake_target = (unsigned long)target | (1UL << 63);
         unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
 
-        if (rt != 31) {
-            // Fast path: specialized gadgets skip XZR check and sf check
-            void *gadget;
-            if (is_cbnz)
-                gadget = sf ? gadget_cbnz_64 : gadget_cbnz_32;
-            else
-                gadget = sf ? gadget_cbz_64 : gadget_cbz_32;
-            gen(state, (unsigned long) gadget);
-            gen(state, (uint64_t)rt);
-        } else {
-            // Fallback: generic gadget handles XZR (rt==31)
-            gen(state, (unsigned long)(is_cbnz ? gadget_cbnz : gadget_cbz));
-            gen(state, rt | ((uint64_t)sf << 8));
-        }
-        gen(state, fake_target);
-        gen(state, fake_fallthrough);
+        if (arm64_internal_continue_enabled && !state->internal_continue_used &&
+                state->internal_continue_count + 2 <= GEN_INTERNAL_CONTINUE_MAX &&
+                PAGE(state->ip) == PAGE(state->block->addr) &&
+                ((arm64_internal_continue_taken_enabled && PAGE(target) == PAGE(state->block->addr) &&
+                  target > state->ip && target - state->ip <= 8) || target < state->ip)) {
+            uint64_t op = rt | ((uint64_t)sf << 8) | ((uint64_t)is_cbnz << 9);
+            if (arm64_internal_continue_taken_enabled && PAGE(target) == PAGE(state->block->addr) &&
+                    target > state->ip && target - state->ip <= 8) {
+                // Taken edge continues through a private internal-continue record;
+                // fallthrough exits normally through fake-IP/block dispatch.
+                gen(state, (unsigned long) gadget_cbz_taken_internal);
+                gen(state, op);
+                unsigned internal_patch_ip = state->size;
+                gen(state, 0);
+                gen(state, fake_fallthrough);
+                state->jump_ip[0] = state->size - 1;  // external fallthrough
+                unsigned internal_continue_ip = state->size;
+                if (!gen_record_internal_continue_patch(state, internal_patch_ip, internal_continue_ip) ||
+                        !gen_emit_internal_continue_record(state, target)) {
+                    abort();
+                }
+                ARM64_INTERNAL_CONTINUE_STAT_INC(arm64_internal_continue_cbz_taken_count);
+                state->internal_continue_used = 1;
+                state->internal_continue_segment_start = target;
+                state->internal_continue_segment_budget = GEN_INTERNAL_CONTINUE_BUDGET_INSNS;
+                state->ip = target;
+                return 1;
+            }
 
-        // Record both jump targets for potential block chaining
-        state->jump_ip[0] = state->size - 2;  // target
-        state->jump_ip[1] = state->size - 1;  // fallthrough
-        return 0;
+            // Taken edge exits normally; fallthrough continues through a private
+            // internal-continue record. The only public chain slot is the target.
+            gen(state, (unsigned long) gadget_cbz_fallthrough_internal);
+            gen(state, op);
+            gen(state, fake_target);
+            state->jump_ip[0] = state->size - 1;  // external taken target
+            unsigned internal_patch_ip = state->size;
+            gen(state, 0);
+            unsigned internal_continue_ip = state->size;
+            if (!gen_record_internal_continue_patch(state, internal_patch_ip, internal_continue_ip) ||
+                    !gen_emit_internal_continue_record(state, state->ip)) {
+                abort();
+            }
+            ARM64_INTERNAL_CONTINUE_STAT_INC(arm64_internal_continue_cbz_fallthrough_count);
+            state->internal_continue_used = 1;
+            state->internal_continue_segment_start = state->ip;
+            state->internal_continue_segment_budget = GEN_INTERNAL_CONTINUE_BUDGET_INSNS;
+            return 1;
+        } else {
+            if (rt != 31) {
+                // Fast path: specialized gadgets skip XZR check and sf check
+                void *gadget;
+                if (is_cbnz)
+                    gadget = sf ? gadget_cbnz_64 : gadget_cbnz_32;
+                else
+                    gadget = sf ? gadget_cbz_64 : gadget_cbz_32;
+                gen(state, (unsigned long) gadget);
+                gen(state, (uint64_t)rt);
+            } else {
+                // Fallback: generic gadget handles XZR (rt==31)
+                gen(state, (unsigned long)(is_cbnz ? gadget_cbnz : gadget_cbz));
+                gen(state, rt | ((uint64_t)sf << 8));
+            }
+            gen(state, fake_target);
+            gen(state, fake_fallthrough);
+
+            // Record both jump targets for potential block chaining
+            state->jump_ip[0] = state->size - 2;  // target
+            state->jump_ip[1] = state->size - 1;  // fallthrough
+            return 0;
+        }
     }
 
     // Test and branch (TBZ, TBNZ)
@@ -1997,18 +2632,67 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         unsigned long fake_target = (unsigned long)target | (1UL << 63);
         unsigned long fake_fallthrough = (unsigned long)state->ip | (1UL << 63);
 
-        if (is_tbnz) {
-            gen(state, (unsigned long) gadget_tbnz);
-        } else {
-            gen(state, (unsigned long) gadget_tbz);
-        }
-        gen(state, rt | (bit_pos << 8));
-        gen(state, fake_target);
-        gen(state, fake_fallthrough);
+        if (arm64_internal_continue_enabled && !state->internal_continue_used &&
+                state->internal_continue_count + 2 <= GEN_INTERNAL_CONTINUE_MAX &&
+                PAGE(state->ip) == PAGE(state->block->addr) &&
+                ((arm64_internal_continue_taken_enabled && PAGE(target) == PAGE(state->block->addr) &&
+                  target > state->ip && target - state->ip <= 8) || target < state->ip)) {
+            uint64_t op = rt | ((uint64_t)bit_pos << 8) | ((uint64_t)is_tbnz << 14);
+            if (arm64_internal_continue_taken_enabled && PAGE(target) == PAGE(state->block->addr) &&
+                    target > state->ip && target - state->ip <= 8) {
+                // Taken edge continues through a private internal-continue record;
+                // fallthrough exits normally through fake-IP/block dispatch.
+                gen(state, (unsigned long) gadget_tbz_taken_internal);
+                gen(state, op);
+                unsigned internal_patch_ip = state->size;
+                gen(state, 0);
+                gen(state, fake_fallthrough);
+                state->jump_ip[0] = state->size - 1;  // external fallthrough
+                unsigned internal_continue_ip = state->size;
+                if (!gen_record_internal_continue_patch(state, internal_patch_ip, internal_continue_ip) ||
+                        !gen_emit_internal_continue_record(state, target)) {
+                    abort();
+                }
+                ARM64_INTERNAL_CONTINUE_STAT_INC(arm64_internal_continue_tbz_taken_count);
+                state->internal_continue_used = 1;
+                state->internal_continue_segment_start = target;
+                state->internal_continue_segment_budget = GEN_INTERNAL_CONTINUE_BUDGET_INSNS;
+                state->ip = target;
+                return 1;
+            }
 
-        state->jump_ip[0] = state->size - 2;  // target
-        state->jump_ip[1] = state->size - 1;  // fallthrough
-        return 0;
+            // Taken edge exits normally; fallthrough continues through a private
+            // internal-continue record. The only public chain slot is the target.
+            gen(state, (unsigned long) gadget_tbz_fallthrough_internal);
+            gen(state, op);
+            gen(state, fake_target);
+            state->jump_ip[0] = state->size - 1;  // external taken target
+            unsigned internal_patch_ip = state->size;
+            gen(state, 0);
+            unsigned internal_continue_ip = state->size;
+            if (!gen_record_internal_continue_patch(state, internal_patch_ip, internal_continue_ip) ||
+                    !gen_emit_internal_continue_record(state, state->ip)) {
+                abort();
+            }
+            ARM64_INTERNAL_CONTINUE_STAT_INC(arm64_internal_continue_tbz_fallthrough_count);
+            state->internal_continue_used = 1;
+            state->internal_continue_segment_start = state->ip;
+            state->internal_continue_segment_budget = GEN_INTERNAL_CONTINUE_BUDGET_INSNS;
+            return 1;
+        } else {
+            if (is_tbnz) {
+                gen(state, (unsigned long) gadget_tbnz);
+            } else {
+                gen(state, (unsigned long) gadget_tbz);
+            }
+            gen(state, rt | (bit_pos << 8));
+            gen(state, fake_target);
+            gen(state, fake_fallthrough);
+
+            state->jump_ip[0] = state->size - 2;  // target
+            state->jump_ip[1] = state->size - 1;  // fallthrough
+            return 0;
+        }
     }
 
     // Unconditional branch register (BR, BLR, RET)
@@ -2022,19 +2706,15 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
                 gen(state, rn);
                 break;
             case 1:  // BLR
-#ifdef ISH_JIT
-                // [gadget][block_self_ptr][return_addr][return_cont][rn]: the
-                // first words match BL so an indirect call fills ret_cache too
-                // and its RET (gadget or native) stays out of the run loop.
                 gen(state, (unsigned long) gadget_branch_link_reg);
-                gen(state, 0);                                        // block self-pointer (gen_end)
-                gen(state, state->ip);                                // return address
-                gen(state, (unsigned long) state->ip | (1UL << 63));  // return continuation (chained)
+#ifdef ISH_JIT
+                gen(state, 0); // block self, patched by gen_end
+                gen(state, state->ip);
+                gen(state, (unsigned long) state->ip | (1UL << 63));
                 gen(state, rn);
                 state->block_patch_ip = state->size - 4;
                 state->jump_ip[0] = state->size - 2;
 #else
-                gen(state, (unsigned long) gadget_branch_link_reg);
                 gen(state, rn);
                 gen(state, state->ip);  // return address
 #endif
@@ -2064,19 +2744,41 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
         // DMB: 1101 0101 0000 0011 0011 CRm 1011 1111 = 0xd50330bf | (CRm << 8)
         // DSB: 1101 0101 0000 0011 0011 CRm 1001 1111 = 0xd503309f | (CRm << 8)
         // ISB: 1101 0101 0000 0011 0011 CRm 1101 1111 = 0xd50330df | (CRm << 8)
-        if ((insn & 0xfffff0ff) == 0xd50330bf ||  // DMB
-            (insn & 0xfffff0ff) == 0xd503309f ||  // DSB
-            (insn & 0xfffff0ff) == 0xd50330df) {  // ISB
-            // Guest threads run as real host threads sharing host memory,
-            // so guest barriers must issue real host barriers for correctness.
+        // Guest threads run as real host threads sharing host memory, so guest
+        // barriers must issue real host barriers. Keep DSB/ISB distinct: DSB
+        // is stronger than DMB, and ISB is an instruction-synchronization event.
+        if ((insn & 0xfffff0ff) == 0xd50330bf) {  // DMB
             gen(state, (unsigned long) gadget_dmb);
+            return 1;
+        }
+        if ((insn & 0xfffff0ff) == 0xd503309f) {  // DSB
+            gen(state, (unsigned long) gadget_dsb);
+            return 1;
+        }
+        if ((insn & 0xfffff0ff) == 0xd50330df) {  // ISB
+            gen(state, (unsigned long) gadget_isb);
             return 1;
         }
 
         // CLREX — Clear Exclusive Monitor
         // Encoding: 1101 0101 0000 0011 0011 CRm 0101 1111 = 0xd503305f | (CRm << 8)
         if ((insn & 0xfffff0ff) == 0xd503305f) {
-            // NOP — exclusive monitor is cleared by STXR/STLXR in our implementation
+            // Must clear both single and pair exclusive monitor state.
+            // Treating CLREX as NOP lets a subsequent STXR/STXP succeed
+            // when architecture requires failure.
+            gen(state, (unsigned long) gadget_clrex);
+            return 1;
+        }
+
+        // Data cache zero by VA. DCZID_EL0 below advertises a 64-byte block.
+        if ((insn & 0xffffffe0) == 0xd50b7420) {  // DC ZVA
+            uint32_t rt = insn & 0x1f;
+            // Although decoded as a system instruction, this writes memory.
+            // A CoW fault must retry the zero, not replay earlier loop updates.
+            gen(state, (unsigned long) gadget_set_jit_saved_pc);
+            gen(state, state->orig_ip);
+            gen(state, (unsigned long) gadget_dc_zva);
+            gen(state, rt);
             return 1;
         }
 
@@ -2185,8 +2887,13 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
 
             int sysreg_id = -1;
 
+            // MIDR_EL1: op0=3, op1=0, CRn=0, CRm=0, op2=0
+            // User runtimes such as Zig probe this in CPU model detection paths.
+            if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 0 && op2 == 0) {
+                sysreg_id = SYSREG_ID_MIDR_EL1;
+            }
             // CTR_EL0: op0=3, op1=3, CRn=0, CRm=0, op2=1 (insn & 0xffffffe0 == 0xd53b00e0)
-            if (op0 == 3 && op1 == 3 && CRn == 0 && CRm == 0 && op2 == 1) {
+            else if (op0 == 3 && op1 == 3 && CRn == 0 && CRm == 0 && op2 == 1) {
                 sysreg_id = SYSREG_ID_CTR_EL0;
             }
             // DCZID_EL0: op0=3, op1=3, CRn=0, CRm=0, op2=7 (insn & 0xffffffe0 == 0xd53b00e0)
@@ -2209,6 +2916,11 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             else if (op0 == 3 && op1 == 3 && CRn == 2 && CRm == 4 && op2 == 1) {
                 sysreg_id = SYSREG_ID_RNDRRS;
             }
+            // ID_AA64DFR0/DFR1_EL1: op0=3, op1=0, CRn=0, CRm=5, op2=0/1
+            // User runtimes probe these for CPU feature models; report no optional debug features.
+            else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 5 && op2 <= 1) {
+                sysreg_id = SYSREG_ID_ZERO;
+            }
             // ID_AA64PFR0_EL1: op0=3, op1=0, CRn=0, CRm=4, op2=0
             else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 4 && op2 == 0) {
                 sysreg_id = SYSREG_ID_ID_AA64PFR0_EL1;
@@ -2228,6 +2940,11 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
             // ID_AA64ISAR1_EL1: op0=3, op1=0, CRn=0, CRm=6, op2=1
             else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 6 && op2 == 1) {
                 sysreg_id = SYSREG_ID_ID_AA64ISAR1_EL1;
+            }
+            // ID_AA64MMFR0..3_EL1: op0=3, op1=0, CRn=0, CRm=7, op2=0..3
+            // Report no optional memory-model extensions beyond the base ABI.
+            else if (op0 == 3 && op1 == 0 && CRn == 0 && CRm == 7 && op2 <= 3) {
+                sysreg_id = SYSREG_ID_ZERO;
             }
             // CNTVCT_EL0: op0=3, op1=3, CRn=14, CRm=0, op2=2
             else if (op0 == 3 && op1 == 3 && CRn == 14 && CRm == 0 && op2 == 2) {
@@ -2259,6 +2976,16 @@ static int gen_branch(struct gen_state *state, uint32_t insn) {
  * Loads and Stores
  */
 static int gen_ldst(struct gen_state *state, uint32_t insn) {
+    // Normal-register LDR X unsigned-immediate saves its retry PC in the load
+    // gadget itself (as does its LDR+CBZ/CBNZ fusion). Avoid a separate gadget
+    // dispatch and code-stream pointer for this common case. All other memory
+    // instructions retain the standalone precise-PC save.
+    bool inline_load64_pc = (insn & 0xffc00000) == 0xf9400000 &&
+                           ((insn >> 5) & 0x1f) != 31 && (insn & 0x1f) != 31;
+    if (!inline_load64_pc) {
+        gen(state, (unsigned long) gadget_set_jit_saved_pc);
+        gen(state, state->orig_ip);
+    }
     uint32_t op0 = (insn >> 28) & 0xf;
 
     // Atomic memory operations (LSE): LDADD/LDCLR/LDEOR/LDSET/LDUMAX/LDUMIN/LDSMAX/LDSMIN/SWP
@@ -2295,38 +3022,12 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         return 1;
     }
 
-    // Atomic compare-and-swap PAIR — 64-bit variant (CASP{A}{L}, sz=1): a TRUE
-    // 128-bit atomic (compares {Rs,Rs+1} vs 16 bytes of mem, writes {Rt,Rt+1}).
-    // Encoding: 0 sz 001000 0 A 1 Rs o0 11111 Rn Rt  (bit31=0, bit23=0), sz=bit30.
-    // Must be matched BEFORE plain CAS below. Handling it as a 64-bit CAS tears
-    // the pair — exactly the libpas pas_versioned_field {value,version}
-    // corruption that hangs Bun/JSC. sz MUST be in the match (0x40000000):
-    // the 32-bit CASP variant (sz=0) is only an 8-byte atomic over a pair of
-    // 32-bit registers and would be mis-emulated as a 16-byte atomic here.
-    if ((insn & 0xffa07c00) == 0x48207c00) {
-        uint32_t A = (insn >> 22) & 1;    // acquire (L, bit22)
-        uint32_t R = (insn >> 15) & 1;    // release (o0, bit15)
-        uint32_t rs = (insn >> 16) & 0x1f;  // expected pair (Rs, Rs+1)
-        uint32_t rn = (insn >> 5) & 0x1f;
-        uint32_t rt = insn & 0x1f;          // desired pair (Rt, Rt+1)
-
-        // Generate address from Rn
-        gen(state, (unsigned long) gadget_calc_addr_imm);
-        gen(state, rn | (0ULL << 8));  // offset = 0
-
-        if (R) gen(state, (unsigned long) gadget_dmb);  // release barrier before
-        gen(state, (unsigned long) gadget_atomic_casp);
-        gen(state, rs | ((uint64_t)rt << 8));
-        if (A) gen(state, (unsigned long) gadget_dmb);  // acquire barrier after
-        return 1;
-    }
-
-    // Atomic compare-and-swap PAIR — 32-bit variant (CASP{A}{L}, sz=0): an
-    // 8-byte atomic over the {Ws,W(s+1)} / {Wt,W(t+1)} register pairs, where
-    // Ws is the low word and W(s+1) the high word of a 64-bit quantity. We
-    // emulate it as a single 64-bit CAS: pack expected {Ws,W(s+1)} and desired
-    // {Wt,W(t+1)} into 64-bit values. Same encoding as above but bit30=0.
-    if ((insn & 0xffa07c00) == 0x08207c00) {
+    // Atomic compare-and-swap pair (CASP/CASPA/CASPL/CASPAL)
+    // Encoding overlaps single CAS, but bit23 is clear and size selects
+    // pair width: 0 = two 32-bit words, 1 = two 64-bit words.
+    if ((insn & 0x3f200c00) == 0x08200c00 && ((insn >> 23) & 1) == 0 &&
+            ((insn >> 30) & 0x3) <= 1) {
+        uint32_t pair_size = ((insn >> 30) & 0x1) + 2;
         uint32_t A = (insn >> 22) & 1;
         uint32_t R = (insn >> 15) & 1;
         uint32_t rs = (insn >> 16) & 0x1f;
@@ -2335,30 +3036,22 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
 
         gen(state, (unsigned long) gadget_calc_addr_imm);
         gen(state, rn | (0ULL << 8));
-
         if (R) gen(state, (unsigned long) gadget_dmb);
-        // 32-bit pair CAS packs the register pair into one 64-bit word; the
-        // dedicated gadget assembles {Ws:W(s+1)} / {Wt:W(t+1)} and does an
-        // 8-byte atomic compare-and-swap.
-        gen(state, (unsigned long) gadget_atomic_casp32);
-        gen(state, rs | ((uint64_t)rt << 8));
+        gen(state, (unsigned long) gadget_atomic_casp);
+        gen(state, rs | ((uint64_t)rt << 8) | ((uint64_t)pair_size << 16));
         if (A) gen(state, (unsigned long) gadget_dmb);
         return 1;
     }
 
-    // Atomic compare-and-swap (CAS/CASA/CASL/CASAL) — single register, any
-    // size (CASB/CASH/CAS w/x). Encoding: size:001000:1:A:1:Rs:R:11111:Rn:Rt
-    // bit23=1 distinguishes CAS from CASP (bit23=0). We must NOT also require
-    // bit31: bit31/bit30 are the size field, so byte CAS (CASB/CASALB, size=00,
-    // bit31=0) and halfword CAS (CASH, size=01) have bit31=0 and would be
-    // missed. The original mask (0x3f200c00) checked bit23 as part of neither —
-    // it matched CASP too (mis-handled as 64-bit CAS). This mask checks bit23=1
-    // (excludes CASP, handled above) but leaves the size field free so all four
-    // CAS widths match. A=acquire (L, bit22), R=release (o0, bit15).
-    if ((insn & 0x3fa07c00) == 0x08a07c00) {
+    // Atomic compare-and-swap (CAS/CASA/CASL/CASAL)
+    // Encoding: size:001000:1:A:1:Rs:R:11111:Rn:Rt
+    // bit23 is fixed 1 for single-register CAS; A=acquire is bit22,
+    // R=release is bit15. Pair exclusives (LDXP/STXP) have the same broad
+    // opcode mask but bit23=0 and size=2/3, so keep this predicate narrow.
+    if ((insn & 0x3f200c00) == 0x08200c00 && ((insn >> 23) & 1) == 1) {
         uint32_t size = (insn >> 30) & 0x3;
-        uint32_t A = (insn >> 22) & 1;    // acquire (L, bit22)
-        uint32_t R = (insn >> 15) & 1;    // release (o0, bit15)
+        uint32_t A = (insn >> 22) & 1;    // acquire
+        uint32_t R = (insn >> 15) & 1;    // release
         uint32_t rs = (insn >> 16) & 0x1f;  // expected value (and result)
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rt = insn & 0x1f;          // new value
@@ -2511,6 +3204,24 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
 
         bool is_load = (opc & 1) == 1 || (opc & 2) == 2;
         bool sign_extend = (opc & 2) != 0;
+        bool extend64 = sign_extend && opc == 2;
+        if (is_load) {
+            count_ldr_cbz_candidate(state, rn, rt, size, sign_extend);
+            if (!sign_extend && size == 3 && try_fuse_ldr64_cbz64(state, rn, rt, imm12) == 0)
+                return 0;
+            if (!sign_extend && size == 3 && try_fuse_ldr64_sp_cbz64(state, rn, rt, imm12) == 0)
+                return 0;
+            if (sign_extend && size == 2 && try_fuse_ldr32_sx_cbz64(state, rn, rt, imm12) == 0)
+                return 0;
+            if (sign_extend && size < 2 && try_fuse_ldr_sx_cbz(state, rn, rt, imm12, size, extend64) == 0)
+                return 0;
+            if (!sign_extend && size == 2 && try_fuse_ldr32_cbz32(state, rn, rt, imm12) == 0)
+                return 0;
+            if (!sign_extend && size == 1 && try_fuse_ldr16_cbz32(state, rn, rt, imm12) == 0)
+                return 0;
+            if (!sign_extend && size == 0 && try_fuse_ldr8_cbz32(state, rn, rt, imm12) == 0)
+                return 0;
+        }
 
         // Use fused gadgets for non-sign-extending loads and all stores
         // Sign-extending 8/16-bit loads are less common, keep as 3-gadget
@@ -2538,6 +3249,8 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
                 }
                 gen(state, (unsigned long) gadget);
                 gen(state, fused_param);
+                if (gadget == gadget_load64_imm_fast)
+                    gen(state, state->orig_ip);
             } else {
                 void *gadget;
                 switch (size) {
@@ -2650,19 +3363,6 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
 
         if (use_fused_reg) {
             uint64_t fused_param = rt | ((uint64_t)rn << 8) | ((uint64_t)rm << 16) | ((uint64_t)shift << 24);
-            // Fast path: 32/64-bit non-sign-extending loads, all regs != 31.
-            // Saves ~6 inline branches by skipping XZR/SP checks.
-            bool fast_load = is_load && !sign_extend && rn != 31 && rm != 31 && rt != 31;
-            if (fast_load && size == 3) {
-                gen(state, (unsigned long) gadget_load64_reg_fast);
-                gen(state, fused_param);
-                return 1;
-            }
-            if (fast_load && size == 2) {
-                gen(state, (unsigned long) gadget_load32_reg_fast);
-                gen(state, fused_param);
-                return 1;
-            }
 
             if (is_load) {
                 void *gadget;
@@ -2748,11 +3448,18 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rt = insn & 0x1f;
 
-        // Compute actual offset (scaled by 4 or 8 based on size)
-        int64_t offset;
-        bool is64 = (opc == 2 || (V && opc == 1));  // 64-bit for opc=10, or SIMD Q
-        offset = imm7 * (is64 ? 8 : 4);
+        // Compute actual offset (scaled by element size).  For GPR pairs,
+        // opc=00 is W LDP/STP, opc=10 is X LDP/STP, and opc=01 with L=1
+        // is LDPSW (two sign-extending 32-bit loads into X registers).
+        // opc=01 stores and opc=11 GPR pairs are unallocated.
+        bool is_ldpsw = (!V && L && opc == 1);
+        bool is64 = (V && opc == 1) || (!V && opc == 2);  // SIMD D or GPR X pair
+        int64_t offset = (int64_t)imm7 * (is64 ? 8 : 4);
 
+        if (!V && (opc == 3 || (opc == 1 && !L))) {
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
 
         if (V) {
             // SIMD/FP load/store pair
@@ -2762,7 +3469,7 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
 
             bool is_pre = (mode == 3);
             bool is_post = (mode == 1);
-            bool is_offset = (mode == 2 || mode == 0);  // 0 = STNP/LDNP (non-temporal)
+            bool is_offset = (mode == 2 || mode == 0); // 000=LDNP/STNP, 010=LDP/STP signed offset
 
             if (!is_pre && !is_post && !is_offset) {
                 gen_interrupt(state, INT_UNDEFINED);
@@ -2815,12 +3522,10 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         // For signed offset mode (010), just calculate address
         // For post-indexed (001), use base first, then update
         // For pre-indexed (011), calculate address first, then use and update
-        // For non-temporal mode (000, STNP/LDNP), use signed-offset addressing
-        // — the non-temporal cache hint is advisory and safely ignored.
 
         bool is_pre = (mode == 3);
         bool is_post = (mode == 1);
-        bool is_offset = (mode == 2 || mode == 0);  // 0 = STNP/LDNP (non-temporal)
+        bool is_offset = (mode == 2 || mode == 0); // 000=LDNP/STNP, 010=LDP/STP signed offset
 
         if (!is_pre && !is_post && !is_offset) {
             // Unsupported mode
@@ -2837,51 +3542,16 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
                            | (((uint64_t)(uint16_t)off16) << 24);
             bool fast_pair = rn != 31 && rt != 31 && rt2 != 31;
             void *gadget;
-            if (L)
-                gadget = fast_pair ? (is64 ? gadget_ldp64_imm_fast : gadget_ldp32_imm_fast)
-                                   : (is64 ? gadget_ldp64_imm : gadget_ldp32_imm);
-            else
+            if (L) {
+                if (is_ldpsw)
+                    gadget = fast_pair ? gadget_ldpsw_imm_fast : gadget_ldpsw_imm;
+                else
+                    gadget = fast_pair ? (is64 ? gadget_ldp64_imm_fast : gadget_ldp32_imm_fast)
+                                       : (is64 ? gadget_ldp64_imm : gadget_ldp32_imm);
+            } else {
                 gadget = fast_pair ? (is64 ? gadget_stp64_imm_fast : gadget_stp32_imm_fast)
                                    : (is64 ? gadget_stp64_imm : gadget_stp32_imm);
-            gen(state, (unsigned long) gadget);
-            gen(state, param);
-            return 1;
-        }
-
-        // Pre/post-indexed fast path, SP-base (rn == 31): function prologue/epilogue
-        // STP X29, X30, [SP, #-N]! and LDP X29, X30, [SP], #N. Common in nearly every
-        // guest binary; the generic 3-gadget path is the largest single hot pair on
-        // Python workloads.
-        // For LDP-postidx, ARM ARM forbids rt or rt2 == rn (SP); checks unnecessary.
-        // For STP we accept any rt/rt2 (including XZR, gadget zeros it).
-        if (is64 && rn == 31) {
-            int32_t off32 = (int32_t)offset;
-            uint64_t param = (uint64_t)(rt & 0x1f)
-                           | ((uint64_t)(rt2 & 0x1f) << 8)
-                           | (((uint64_t)(uint32_t)off32) << 16);
-            void *gadget;
-            if (L) gadget = is_pre ? gadget_ldp64_imm_preidx_sp : gadget_ldp64_imm_postidx_sp;
-            else   gadget = is_pre ? gadget_stp64_imm_preidx_sp : gadget_stp64_imm_postidx_sp;
-            gen(state, (unsigned long) gadget);
-            gen(state, param);
-            return 1;
-        }
-
-        // Pre/post-indexed fast path: rn != 31, rt != 31, rt2 != 31, 64-bit only.
-        // To preserve ARM "writeback after access" semantics for post-indexed
-        // ldp where rt or rt2 == rn (writeback overrides loaded value), we
-        // restrict the fast path to disjoint dest/base registers and let the
-        // generic 3-gadget sequence handle the overlap case.
-        if (is64 && rn != 31 && rt != 31 && rt2 != 31 &&
-            rn != rt && rn != rt2) {
-            int16_t off16 = (int16_t)offset;
-            uint64_t param = (uint64_t)(rt & 0x1f)
-                           | ((uint64_t)(rt2 & 0x1f) << 8)
-                           | ((uint64_t)(rn & 0x1f) << 16)
-                           | (((uint64_t)(uint16_t)off16) << 24);
-            void *gadget;
-            if (L) gadget = is_pre ? gadget_ldp64_imm_preidx_fast : gadget_ldp64_imm_postidx_fast;
-            else   gadget = is_pre ? gadget_stp64_imm_preidx_fast : gadget_stp64_imm_postidx_fast;
+            }
             gen(state, (unsigned long) gadget);
             gen(state, param);
             return 1;
@@ -2902,7 +3572,7 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
 
         // Step 2: Perform the load/store pair
         if (L) {
-            gen(state, (unsigned long) (is64 ? gadget_ldp64 : gadget_ldp32));
+            gen(state, (unsigned long) (is_ldpsw ? gadget_ldpsw : (is64 ? gadget_ldp64 : gadget_ldp32)));
         } else {
             gen(state, (unsigned long) (is64 ? gadget_stp64 : gadget_stp32));
         }
@@ -3018,76 +3688,6 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         bool is_pre_indexed = (mode == 3);
         bool is_unscaled = (mode == 0);  // STUR/LDUR - offset applied, no writeback
         bool is_load = (opc == 1) || (opc == 2) || (opc == 3);
-        bool sign_extend_byte_or_half = (opc >= 2) && size < 2;
-
-        // Fast path: unscaled imm form (LDUR/STUR), no writeback, no XZR/SP,
-        // no sign-extend on byte/halfword. Emits a single fused gadget that
-        // computes address + does the load/store + writes the destination,
-        // skipping the dispatch overhead of calc_addr_imm + load/store + store_reg.
-        if (is_unscaled && rn != 31 && rt != 31 && !sign_extend_byte_or_half) {
-            uint64_t param = rt | ((uint64_t)rn << 8) | ((uint64_t)((int64_t)(int32_t)imm9 & 0xffffffffffffULL) << 16);
-            void *g = NULL;
-            if (is_load) {
-                bool sign_extend_word = (opc == 2) && size == 2;
-                if (!sign_extend_word) {
-                    switch (size) {
-                        case 0: g = gadget_load8_imm_signed_fast;  break;
-                        case 1: g = gadget_load16_imm_signed_fast; break;
-                        case 2: g = gadget_load32_imm_signed_fast; break;
-                        case 3: g = gadget_load64_imm_signed_fast; break;
-                    }
-                }
-            } else {
-                switch (size) {
-                    case 0: g = gadget_store8_imm_signed_fast;  break;
-                    case 1: g = gadget_store16_imm_signed_fast; break;
-                    case 2: g = gadget_store32_imm_signed_fast; break;
-                    case 3: g = gadget_store64_imm_signed_fast; break;
-                }
-            }
-            if (g != NULL) {
-                gen(state, (unsigned long) g);
-                gen(state, param);
-                return 1;
-            }
-        }
-
-        // Pre/post-indexed fast path (single fused gadget): non-SP base,
-        // non-XZR data, disjoint base/data, 32 or 64-bit width, no sign-extend.
-        // Replaces the calc_addr + load/store + store_reg + writeback chain
-        // (4 gadget dispatches → 1).
-        // Pre/post-indexed fast paths.
-        // - Generic: rn != 31, rt != 31, !(load && rt==rn), size in {2,3}, no sign-extend.
-        // - STR XZR: rn != 31, rt == 31, !is_load (store XZR is "store zero" idiom).
-        // For LDR post-indexed where rt == rn, ARM CONSTRAINED UNPREDICTABLE behaviour;
-        // we fall back to the 4-gadget chain rather than risk a wrong write order.
-        if (!is_unscaled && rn != 31 && (size == 2 || size == 3)) {
-            uint64_t param = (uint64_t)(rt & 0x1f)
-                           | ((uint64_t)(rn & 0x1f) << 8)
-                           | (((uint64_t)(uint32_t)(int32_t)imm9) << 16);
-            void *g = NULL;
-            if (is_load) {
-                if (rt != 31 && rn != rt && !(opc & 2)) {
-                    if (size == 3) g = is_pre_indexed ? gadget_ldr64_imm_preidx_fast : gadget_ldr64_imm_postidx_fast;
-                    else            g = is_pre_indexed ? gadget_ldr32_imm_preidx_fast : gadget_ldr32_imm_postidx_fast;
-                }
-            } else {
-                // Store
-                if (rt != 31) {
-                    if (size == 3) g = is_pre_indexed ? gadget_str64_imm_preidx_fast : gadget_str64_imm_postidx_fast;
-                    else            g = is_pre_indexed ? gadget_str32_imm_preidx_fast : gadget_str32_imm_postidx_fast;
-                } else {
-                    // STR XZR — store zero
-                    if (size == 3) g = is_pre_indexed ? gadget_str64_xzr_imm_preidx_fast : gadget_str64_xzr_imm_postidx_fast;
-                    else            g = is_pre_indexed ? gadget_str32_xzr_imm_preidx_fast : gadget_str32_xzr_imm_postidx_fast;
-                }
-            }
-            if (g != NULL) {
-                gen(state, (unsigned long) g);
-                gen(state, param);
-                return 1;
-            }
-        }
 
         // Calculate address:
         // - mode=0 (unscaled): address = base + offset (no writeback)
@@ -3199,19 +3799,10 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
                 gen(state, rt | ((uint64_t)rt2 << 8) | ((uint64_t)size << 16));
                 if (o0) gen(state, (unsigned long) gadget_dmb);  // LDAXP: acquire
             } else {
-                // STXP/STLXP — must be a TRUE atomic pair CAS against the
-                // values loaded by LDXP. Emulating it as a plain store pair
-                // that always reports success tears lock-free algorithms
-                // (128-bit __atomic_compare_exchange fallbacks) under threads.
-                if (size != 2 && size != 3) {
-                    gen_interrupt(state, INT_UNDEFINED);
-                    return 0;
-                }
                 if (o0) gen(state, (unsigned long) gadget_dmb);  // STLXP: release
-                extern void gadget_stxp_c(void);
+                // STXP/STLXP - Pair store exclusive with status result in Rs
                 gen(state, (unsigned long) gadget_stxp_c);
-                gen(state, rt | ((uint64_t)rt2 << 8) | ((uint64_t)rs << 16) |
-                        ((uint64_t)size << 24));
+                gen(state, rs | ((uint64_t)rt << 8) | ((uint64_t)rt2 << 16) | ((uint64_t)size << 24));
             }
             return 1;
         }
@@ -3463,9 +4054,9 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         if (base_opcode == 0) {
             elem_size = 1;
             lane = (Q << 3) | (S << 2) | size;
-        } else if (base_opcode == 2) {
+        } else if (base_opcode == 2 && (size & 1) == 0) {
             elem_size = 2;
-            lane = (Q << 2) | (S << 1) | (size & 1);
+            lane = (Q << 2) | (S << 1) | (size >> 1);
         } else if (base_opcode == 4 && size == 0) {
             elem_size = 4;
             lane = (Q << 1) | S;
@@ -3570,9 +4161,9 @@ static int gen_ldst(struct gen_state *state, uint32_t insn) {
         if (base_opcode == 0) {
             elem_size = 1;
             lane = (Q << 3) | (S << 2) | size;
-        } else if (base_opcode == 2) {
+        } else if (base_opcode == 2 && (size & 1) == 0) {
             elem_size = 2;
-            lane = (Q << 2) | (S << 1) | (size & 1);
+            lane = (Q << 2) | (S << 1) | (size >> 1);
         } else if (base_opcode == 4 && size == 0) {
             elem_size = 4;
             lane = (Q << 1) | S;
@@ -3708,28 +4299,6 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
             }
         }
 
-        // Fast path: AND/ORR/EOR (no flags, no inversion, no XZR/SP).
-        // Covers the bulk of CPython interpreter bit ops + CRC inner loops.
-        if (N == 0 && opc != 3 && rn != 31 && rm != 31 && rd != 31) {
-            void *fast = NULL;
-            if (sf) {
-                switch (opc) {
-                    case 0: fast = gadget_and_reg_64_nshift; break;
-                    case 1: fast = gadget_orr_reg_64_nshift; break;
-                    case 2: fast = gadget_eor_reg_64_nshift; break;
-                }
-            } else {
-                switch (opc) {
-                    case 0: fast = gadget_and_reg_32_nshift; break;
-                    case 1: fast = gadget_orr_reg_32_nshift; break;
-                    case 2: fast = gadget_eor_reg_32_nshift; break;
-                }
-            }
-            gen(state, (unsigned long) fast);
-            gen(state, rd | ((uint64_t)rn << 8) | ((uint64_t)rm << 16));
-            return 1;
-        }
-
         void *gadget;
         switch (opc) {
             case 0: gadget = N ? gadget_and_reg : gadget_and_reg; break;  // AND/BIC
@@ -3779,29 +4348,14 @@ static int gen_dp_reg(struct gen_state *state, uint32_t insn) {
             if (fused == 0) return 0;
         }
         if (can_spec_reg && S) {
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_subs_reg_64_nshift : gadget_adds_reg_64_nshift));
             gen(state, rd | (rn << 8) | (rm << 16));
             return 1;
         }
         if (can_spec_reg && !S && rd != 31) {
+            ARM64_FUSION_STAT_INC(arm64_fusion_addsub_fast_count);
             gen(state, (unsigned long)(op ? gadget_sub_reg_64_nshift : gadget_add_reg_64_nshift));
-            gen(state, rd | (rn << 8) | (rm << 16));
-            return 1;
-        }
-
-        // 32-bit ADD/SUB reg fast path (no shift, no flags, no XZR/SP).
-        // Hot in CRC inner loops, byte-pointer arithmetic, hash mixing.
-        if (!sf && imm6 == 0 && shift == 0 && !S && rn != 31 && rm != 31 && rd != 31) {
-            gen(state, (unsigned long)(op ? gadget_sub_reg_32_nshift : gadget_add_reg_32_nshift));
-            gen(state, rd | (rn << 8) | (rm << 16));
-            return 1;
-        }
-
-        // 32-bit ADDS/SUBS reg fast path (flag-setting, no shift, no XZR/SP).
-        // Hot in Python comparisons, CPython refcount post-decrement.
-        // rd=31 (CMP/CMN) allowed — gadget handles XZR via cmp.
-        if (!sf && imm6 == 0 && shift == 0 && S && rn != 31 && rm != 31) {
-            gen(state, (unsigned long)(op ? gadget_subs_reg_32_nshift : gadget_adds_reg_32_nshift));
             gen(state, rd | (rn << 8) | (rm << 16));
             return 1;
         }
@@ -4794,6 +5348,49 @@ static int gen_simd_fp(struct gen_state *state, uint32_t insn) {
         return 1;
     }
 
+    // SMOV (to general) - extract vector element to GPR with sign extension
+    // Matches: 0Q001110 0imm5 0 01011 Rn Rd
+    if ((insn & 0xbfe0fc00) == 0x0e002c00) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t imm5 = (insn >> 16) & 0x1f;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+
+        int elem_size = -1;
+        if (imm5 & 0x1) elem_size = 0;       // B
+        else if (imm5 & 0x2) elem_size = 1;  // H
+        else if (imm5 & 0x4) elem_size = 2;  // S
+
+        if (elem_size < 0 || (elem_size == 2 && !Q)) {
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
+
+        uint32_t index = imm5 >> (elem_size + 1);
+        uint32_t max_elems = 16u >> elem_size;
+        if (index >= max_elems) {
+            gen_interrupt(state, INT_UNDEFINED);
+            return 0;
+        }
+
+        gen(state, (unsigned long) gadget_umov_vec_to_gpr);
+        gen(state, rd | (rn << 8) | (elem_size << 16) | (index << 20));
+        gen(state, (unsigned long) gadget_load_reg);
+        gen(state, rd);
+        if (elem_size == 0) {
+            gen(state, (unsigned long) gadget_sxtb);
+            gen(state, Q);
+        } else if (elem_size == 1) {
+            gen(state, (unsigned long) gadget_sxth);
+            gen(state, Q);
+        } else {
+            gen(state, (unsigned long) gadget_sxtw);
+        }
+        gen(state, (unsigned long) gadget_store_reg);
+        gen(state, rd);
+        return 1;
+    }
+
     // UMOV/MOV (to general) - extract vector element to GPR
     // Matches: 0Q001110 0imm5 0 01111 Rn Rd (UMOV/MOV scalar from vector)
     if ((insn & 0xbfe0fc00) == 0x0e003c00) {
@@ -5547,42 +6144,6 @@ skip_three_different:
         return 1;
     }
 
-    // AdvSIMD vector FP lane narrow/widen: FCVTN{2}, FCVTL{2}, FCVTXN{2}
-    // Format: 0 Q U 01110 sz 10000 opcode 10 Rn Rd, opcode 0x16 (N) / 0x17 (L, XN)
-    // These are handled before the generic two-register-misc block below because
-    // that block rejects sz=1 with Q=0, which is legal for all three of these
-    // (FCVTN Vd.2s, FCVTL Vd.2d and FCVTXN Vd.2s are all Q=0 forms).
-    if ((insn & 0xbfbff800) == 0x0e216800 ||   // FCVTN{2}   (U=0, opcode 0x16)
-        (insn & 0xbfbff800) == 0x0e217800 ||   // FCVTL{2}   (U=0, opcode 0x17)
-        (insn & 0xbfbff800) == 0x2e216800) {   // FCVTXN{2}  (U=1, opcode 0x16)
-        uint32_t Q = (insn >> 30) & 1;
-        uint32_t U = (insn >> 29) & 1;
-        uint32_t opcode = (insn >> 12) & 0x1f;
-        uint32_t sz = (insn >> 22) & 1;
-        uint32_t rn = (insn >> 5) & 0x1f;
-        uint32_t rd = insn & 0x1f;
-
-        void *gadget = NULL;
-        if (opcode == 0x16 && U == 0) {
-            gadget = gadget_fcvtn_vec;
-        } else if (opcode == 0x17 && U == 0) {
-            gadget = gadget_fcvtl_vec;
-        } else if (opcode == 0x16 && U == 1) {
-            // FCVTXN only narrows double->single; sz=0 is unallocated.
-            if (sz == 0) {
-                gen_interrupt(state, INT_UNDEFINED);
-                return 0;
-            }
-            gadget = gadget_fcvtxn_vec;
-        }
-
-        if (gadget) {
-            gen(state, (unsigned long) gadget);
-            gen(state, rd | (rn << 8) | (sz << 16) | (Q << 24));
-            return 1;
-        }
-    }
-
     // AdvSIMD two-register misc: FP conversions, rounding, unary, compare-with-zero
     // Format: 0 Q U 01110 size 10000 opcode 10 Rn Rd
     // Mask 0xbfbbfc00 ignores Q(bit30) and sz(bit22), matches U+size[1]+opcode
@@ -5646,6 +6207,46 @@ skip_three_different:
         }
     }
 
+    // FCVTN/FCVTN2 - floating-point narrow (two-register misc)
+    // FCVTN:  0 0 0 01110 size 10000 10110 10 Rn Rd
+    // FCVTN2: 0 1 0 01110 size 10000 10110 10 Rn Rd
+    // size=0: S->H, size=1: D->S; Q selects lower/upper destination half.
+    if ((insn & 0xbfbffc00) == 0x0e216800) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t size = (insn >> 22) & 0x1;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        gen(state, (unsigned long) gadget_fcvtn_vec);
+        gen(state, rd | (rn << 8) | (size << 16) | (Q << 24));
+        return 1;
+    }
+
+    // FCVTL/FCVTL2 - floating-point widen long (two-register misc)
+    // FCVTL:  0 0 0 01110 size 10000 10111 10 Rn Rd
+    // FCVTL2: 0 1 0 01110 size 10000 10111 10 Rn Rd
+    // size=0: H->S, size=1: S->D; size[1] must be 0.
+    if ((insn & 0xbfbffc00) == 0x0e217800) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t size = (insn >> 22) & 0x1;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        gen(state, (unsigned long) gadget_fcvtl_vec);
+        gen(state, rd | (rn << 8) | (size << 16) | (Q << 24));
+        return 1;
+    }
+
+    // FCVTXN/FCVTXN2 - double-to-single round-to-odd narrow conversion.
+    // Q=0 writes the lower half and zeros the upper half; Q=1 preserves the
+    // lower half and writes the converted lanes to the upper half.
+    if ((insn & 0xbffffc00) == 0x2e616800) {
+        uint32_t Q = (insn >> 30) & 1;
+        uint32_t rn = (insn >> 5) & 0x1f;
+        uint32_t rd = insn & 0x1f;
+        gen(state, (unsigned long) gadget_fcvtxn_vec);
+        gen(state, rd | (rn << 8) | (Q << 24));
+        return 1;
+    }
+
     // Integer CMEQ #0 (U=0, opcode=0x09)
     if ((insn & 0xbf3ffc00) == 0x0e209800) {
         uint32_t Q = (insn >> 30) & 1;
@@ -5688,16 +6289,14 @@ skip_three_different:
         return 1;
     }
 
-    // REV16 (vector) - AdvSIMD two-register misc, reverse bytes in halfwords
-    // 0 Q 0 01110 00 10000 00001 10 Rn Rd  (U=0, size=00, opcode=00001)
-    // Encoding: 0x0e201800 (.8B) / 0x0e601800 would be size!=0 (undefined for REV16)
-    // Mask checks Q ignored, fixed bits + size==00 + opcode==00001.
-    if ((insn & 0xbffffc00) == 0x0e201800) {
+    // REV16 (vector) - reverse bytes in 16-bit elements
+    // 0 Q 0 01110 00 10000 00001 10 Rn Rd
+    if ((insn & 0xbf3ffc00) == 0x0e201800) {
         uint32_t Q = (insn >> 30) & 1;
         uint32_t rn = (insn >> 5) & 0x1f;
         uint32_t rd = insn & 0x1f;
         gen(state, (unsigned long) gadget_rev16_vec);
-        gen(state, rd | (rn << 8) | (Q << 24));
+        gen(state, rd | (rn << 8) | (Q << 16));
         return 1;
     }
 
@@ -6077,12 +6676,24 @@ skip_three_different:
         uint32_t rd = insn & 0x1f;
 
         // Validate: ftype 0=single, 1=double; opcode must be valid
-        // We handle all common dp1 ops via a generic gadget that re-executes
-        // the instruction natively on the host (with emulated FP reg operands)
+        // We handle all common single/double dp1 ops via a generic gadget that
+        // re-executes the instruction natively on the host (with emulated FP
+        // reg operands). Zig probes scalar FP16 conversion through FCVT Sd,Hn,
+        // so keep that one half-precision form explicit.
         if (ftype <= 1 && opcode <= 15) {
             gen(state, (unsigned long) gadget_fp_dp1);
             // Pack: rd | rn<<8 | ftype<<16 | opcode<<20
             gen(state, rd | (rn << 8) | (ftype << 16) | (opcode << 20));
+            return 1;
+        }
+        if (ftype == 3 && opcode == 4) {
+            gen(state, (unsigned long) gadget_fcvt_h_to_s_scalar);
+            gen(state, rd | (rn << 8));
+            return 1;
+        }
+        if (ftype == 3 && opcode == 5) {
+            gen(state, (unsigned long) gadget_fcvt_h_to_d_scalar);
+            gen(state, rd | (rn << 8));
             return 1;
         }
     }
@@ -6568,6 +7179,17 @@ skip_three_different:
         uint32_t opcode = (insn >> 11) & 0x1f;
         uint32_t Rn = (insn >> 5) & 0x1f;
         uint32_t Rd = insn & 0x1f;
+
+        // Scalar saturating add/sub permit all B/H/S/D element widths.
+        // Inactive lanes must not contribute to the cumulative saturation flag.
+        if (opcode == 0x01 || opcode == 0x05) {
+            void *sat = opcode == 0x01
+                ? (U ? gadget_uqadd_scalar : gadget_sqadd_scalar)
+                : (U ? gadget_uqsub_scalar : gadget_sqsub_scalar);
+            gen(state, (unsigned long) sat);
+            gen(state, Rd | (Rn << 8) | (Rm << 16) | (sz << 24));
+            return 1;
+        }
 
         void *gadget = NULL;
         if (sz == 3 && opcode == 0x10 && U == 0) {

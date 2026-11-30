@@ -1,7 +1,3 @@
-#ifdef __linux__
-#define _GNU_SOURCE
-#include <sys/resource.h>
-#endif
 #include "debug.h"
 #include <time.h>
 #include <signal.h>
@@ -220,7 +216,7 @@ static dword_t nanosleep_interruptible(struct timespec *req, addr_t rem_addr) {
     struct timespec start;
     if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
         return errno_map();
-    long long req_ns = (long long) req->tv_sec * 1000000000LL + req->tv_nsec;
+    __int128 req_ns = (__int128) req->tv_sec * 1000000000 + req->tv_nsec;
 
     // Private cond/lock. Nothing ever notifies it deliberately, so the wait is
     // meant to end by timeout or by signal.
@@ -229,7 +225,7 @@ static dword_t nanosleep_interruptible(struct timespec *req, addr_t rem_addr) {
     lock_init(&sleep_lock);
     cond_init(&sleep_cond);
 
-    long long left_ns = req_ns;
+    __int128 left_ns = req_ns;
     int err = _ETIMEDOUT;
     lock(&sleep_lock);
     // Loop until the deadline is actually reached. wait_for() returns 0 for a
@@ -263,8 +259,9 @@ static dword_t nanosleep_interruptible(struct timespec *req, addr_t rem_addr) {
             long long elapsed_ns = (long long) (now.tv_sec - start.tv_sec) * 1000000000LL
                                  + (long long) (now.tv_nsec - start.tv_nsec);
             left_ns = req_ns - elapsed_ns;
-        } else if (err != _EINTR) {
-            break;   // cannot measure progress and not interrupted; treat as complete
+        } else {
+            err = errno_map();
+            break;
         }
 
         if (err == _EINTR)
@@ -274,6 +271,7 @@ static dword_t nanosleep_interruptible(struct timespec *req, addr_t rem_addr) {
     }
     unlock(&sleep_lock);
     cond_destroy(&sleep_cond);
+    pthread_mutex_destroy(&sleep_lock.m);
 
     // Only an interrupted sleep reports a remainder; a completed one reports
     // zero. Clamp: the signal can arrive after the deadline has already passed.
@@ -282,9 +280,9 @@ static dword_t nanosleep_interruptible(struct timespec *req, addr_t rem_addr) {
         rem_ts.sec = left_ns / 1000000000LL;
         rem_ts.nsec = left_ns % 1000000000LL;
     }
-    if (rem_addr != 0 && user_put(rem_addr, rem_ts))
+    if (err == _EINTR && rem_addr != 0 && user_put(rem_addr, rem_ts))
         return _EFAULT;
-    return err == _EINTR ? _EINTR : 0;
+    return err == _ETIMEDOUT ? 0 : err;
 }
 
 dword_t sys_nanosleep(addr_t req_addr, addr_t rem_addr) {
@@ -293,20 +291,10 @@ dword_t sys_nanosleep(addr_t req_addr, addr_t rem_addr) {
         return _EFAULT;
     STRACE("nanosleep({%lld, %lld}, 0x%x", (long long)req_ts.sec, (long long)req_ts.nsec, rem_addr);
 
-    // Short-circuit only truly tiny sleeps (<=50us: Go's usleep(3..20) inside
-    // scheduler spin loops) into a yield. This used to be <=1ms, which turned
-    // every Go timer / sysmon back-off sleep into a spin — the twin of the
-    // futex sub-ms bug fixed in kernel/futex.c ([T-ish-futex-subms-timeout]).
-    // 50us..1ms now sleep for real through the interruptible helper below.
-    if (req_ts.sec == 0 && req_ts.nsec <= 50000) {
-        sched_yield();
-        if (rem_addr != 0) {
-            struct timespec_ rem_ts = {.sec = 0, .nsec = 0};
-            if (user_put(rem_addr, rem_ts))
-                return _EFAULT;
-        }
-        return 0;
-    }
+    // Unlike the upstream <=50us yield policy, honour every positive sleep.
+    // Validate before calculating the deadline (negative nsec is not a yield).
+    if (req_ts.sec < 0 || req_ts.nsec < 0 || req_ts.nsec >= 1000000000)
+        return _EINVAL;
 
     struct timespec req;
     req.tv_sec = req_ts.sec;
@@ -323,7 +311,8 @@ dword_t sys_clock_nanosleep(dword_t clock, dword_t flags, addr_t req_addr, addr_
            (long long)req_ts.sec, (long long)req_ts.nsec, rem_addr);
 
     clockid_t real_clock;
-    if (clockid_to_real(clock, &real_clock))
+    if (clockid_to_real(clock, &real_clock) ||
+            req_ts.sec < 0 || req_ts.nsec < 0 || req_ts.nsec >= 1000000000)
         return _EINVAL;
 
     struct timespec req;

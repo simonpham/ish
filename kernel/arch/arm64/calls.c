@@ -9,14 +9,9 @@
 #endif
 
 /*
- * ARM64 Linux uses a different syscall numbering than x86.
- * The syscall numbers are based on asm-generic and are mostly sequential.
- *
- * Key differences from x86:
- * - No socketcall() multiplexer - individual socket syscalls
- * - No ipc() multiplexer - individual IPC syscalls
- * - 64-bit stat structures only
- * - Different argument ordering in some syscalls
+ * ARM64 Linux syscall numbers are based on asm-generic and are mostly sequential.
+ * The ABI uses individual socket and IPC syscalls, 64-bit stat structures, and
+ * ARM64-specific argument ordering where Linux defines it.
  */
 
 syscall_t syscall_table[] = {
@@ -84,7 +79,7 @@ syscall_t syscall_table[] = {
     [71]  = (syscall_t) sys_sendfile64,
     [72]  = (syscall_t) sys_pselect,
     [73]  = (syscall_t) sys_ppoll,
-    [74]  = (syscall_t) syscall_stub, // signalfd4
+    [74]  = (syscall_t) sys_signalfd4,
     [75]  = (syscall_t) syscall_stub, // vmsplice
     [76]  = (syscall_t) sys_splice,
     [77]  = (syscall_t) syscall_stub, // tee
@@ -128,7 +123,7 @@ syscall_t syscall_table[] = {
     [115] = (syscall_t) sys_clock_nanosleep,
     [116] = (syscall_t) sys_syslog,
     [117] = (syscall_t) sys_ptrace,
-    [118] = (syscall_t) syscall_stub, // sched_setparam
+    [118] = (syscall_t) sys_sched_setparam,
     [119] = (syscall_t) sys_sched_setscheduler,
     [120] = (syscall_t) sys_sched_getscheduler,
     [121] = (syscall_t) sys_sched_getparam,
@@ -178,7 +173,7 @@ syscall_t syscall_table[] = {
     [165] = (syscall_t) sys_getrusage,
     [166] = (syscall_t) sys_umask,
     [167] = (syscall_t) sys_prctl,
-    [168] = (syscall_t) syscall_stub, // getcpu
+    [168] = (syscall_t) sys_getcpu,
     [169] = (syscall_t) sys_gettimeofday,
     [170] = (syscall_t) sys_settimeofday,
     [171] = (syscall_t) syscall_stub, // adjtimex
@@ -190,24 +185,24 @@ syscall_t syscall_table[] = {
     [177] = (syscall_t) sys_getegid32,
     [178] = (syscall_t) sys_gettid,
     [179] = (syscall_t) sys_sysinfo,
-    [180] = (syscall_t) syscall_stub, // mq_open
-    [181] = (syscall_t) syscall_stub, // mq_unlink
-    [182] = (syscall_t) syscall_stub, // mq_timedsend
-    [183] = (syscall_t) syscall_stub, // mq_timedreceive
-    [184] = (syscall_t) syscall_stub, // mq_notify
-    [185] = (syscall_t) syscall_stub, // mq_getsetattr
-    [186] = (syscall_t) syscall_stub, // msgget
-    [187] = (syscall_t) syscall_stub, // msgctl
-    [188] = (syscall_t) syscall_stub, // msgrcv
-    [189] = (syscall_t) syscall_stub, // msgsnd
-    [190] = (syscall_t) syscall_stub, // semget
-    [191] = (syscall_t) syscall_stub, // semctl
-    [192] = (syscall_t) syscall_stub, // semtimedop
-    [193] = (syscall_t) syscall_stub, // semop
-    [194] = (syscall_t) syscall_stub, // shmget
-    [195] = (syscall_t) syscall_stub, // shmctl
-    [196] = (syscall_t) syscall_stub, // shmat
-    [197] = (syscall_t) syscall_stub, // shmdt
+    [180] = (syscall_t) sys_mq_open,
+    [181] = (syscall_t) sys_mq_unlink,
+    [182] = (syscall_t) sys_mq_timedsend,
+    [183] = (syscall_t) sys_mq_timedreceive,
+    [184] = (syscall_t) sys_mq_notify,
+    [185] = (syscall_t) sys_mq_getsetattr,
+    [186] = (syscall_t) sys_msgget,
+    [187] = (syscall_t) sys_msgctl,
+    [188] = (syscall_t) sys_msgrcv,
+    [189] = (syscall_t) sys_msgsnd,
+    [190] = (syscall_t) sys_semget,
+    [191] = (syscall_t) sys_semctl,
+    [192] = (syscall_t) sys_semtimedop,
+    [193] = (syscall_t) sys_semop,
+    [194] = (syscall_t) sys_shmget,
+    [195] = (syscall_t) sys_shmctl,
+    [196] = (syscall_t) sys_shmat,
+    [197] = (syscall_t) sys_shmdt,
     // Socket syscalls (no multiplexer on arm64)
     [198] = (syscall_t) sys_socket,
     [199] = (syscall_t) sys_socketpair,
@@ -251,7 +246,7 @@ syscall_t syscall_table[] = {
     [237] = (syscall_t) syscall_stub, // set_mempolicy
     [238] = (syscall_t) syscall_stub, // migrate_pages
     [239] = (syscall_t) syscall_stub, // move_pages
-    [240] = (syscall_t) sys_rt_sigreturn, // rt_tgsigqueueinfo
+    [240] = (syscall_t) syscall_stub, // rt_tgsigqueueinfo
     [241] = (syscall_t) syscall_stub, // perf_event_open
     [242] = (syscall_t) sys_accept4,
     [243] = (syscall_t) sys_recvmmsg,
@@ -265,8 +260,8 @@ syscall_t syscall_table[] = {
     [267] = (syscall_t) syscall_stub, // syncfs
     [268] = (syscall_t) syscall_stub, // setns
     [269] = (syscall_t) sys_sendmmsg,
-    [270] = (syscall_t) syscall_stub, // process_vm_readv
-    [271] = (syscall_t) syscall_stub, // process_vm_writev
+    [270] = (syscall_t) sys_process_vm_readv,
+    [271] = (syscall_t) sys_process_vm_writev,
     [272] = (syscall_t) syscall_stub, // kcmp
     [273] = (syscall_t) syscall_stub, // finit_module
     [274] = (syscall_t) syscall_stub, // sched_setattr
@@ -274,11 +269,11 @@ syscall_t syscall_table[] = {
     [276] = (syscall_t) sys_renameat2,
     [277] = (syscall_t) syscall_stub, // seccomp
     [278] = (syscall_t) sys_getrandom,
-    [279] = (syscall_t) syscall_silent_stub, // memfd_create
+    [279] = (syscall_t) sys_memfd_create,
     [280] = (syscall_t) syscall_stub, // bpf
     [281] = (syscall_t) sys_execve, // execveat
     [282] = (syscall_t) syscall_stub, // userfaultfd
-    [283] = (syscall_t) sys_membarrier, // membarrier
+    [283] = (syscall_t) sys_membarrier,
     [284] = (syscall_t) syscall_stub, // mlock2
     [285] = (syscall_t) sys_copy_file_range,
     [286] = (syscall_t) sys_preadv2,
@@ -287,26 +282,17 @@ syscall_t syscall_table[] = {
     [289] = (syscall_t) syscall_stub, // pkey_alloc
     [290] = (syscall_t) syscall_stub, // pkey_free
     [291] = (syscall_t) sys_statx,
-
-    // Linux 5.x+ syscalls. Most are stubbed and let glibc/musl/Node fall back
-    // to the older ABI; the few that we actually implement unblock specific
-    // CLIs that hit hard-error paths instead of falling back.
-    [292 ... 423] = (syscall_t) syscall_silent_stub,    // io_pgetevents/rseq/etc.
-    [424] = (syscall_t) syscall_stub, // pidfd_send_signal
-    [425] = (syscall_t) syscall_silent_stub, // io_uring_setup (Node fallback to epoll)
+    [293] = (syscall_t) sys_rseq,
+    [425] = (syscall_t) syscall_silent_stub, // io_uring_setup
     [426] = (syscall_t) syscall_silent_stub, // io_uring_enter
     [427] = (syscall_t) syscall_silent_stub, // io_uring_register
-    [428 ... 433] = (syscall_t) syscall_stub, // open_tree/move_mount/fs* mount API
     [434] = (syscall_t) sys_pidfd_open, // pidfd_open
-    [435] = (syscall_t) sys_clone3, // clone3 (bun/JSC uses it directly)
-    [436] = (syscall_t) sys_close_range,    // *** unblocks Anthropic claude-cli ***
-    [437] = (syscall_t) syscall_stub, // openat2 (glibc falls back to openat)
-    [438] = (syscall_t) syscall_stub, // pidfd_getfd
-    [439] = (syscall_t) sys_faccessat,      // *** unblocks Google gemini-cli (faccessat2 reuses sys_faccessat) ***
-    [440] = (syscall_t) syscall_silent_stub, // process_madvise
-    [441] = (syscall_t) syscall_silent_stub, // epoll_pwait2 (libuv falls back)
-    [442 ... 448] = (syscall_t) syscall_stub, // mount_setattr/quotactl_fd/landlock/memfd_secret/process_mrelease
-    [449] = (syscall_t) syscall_stub, // futex_waitv
+    [435] = (syscall_t) sys_clone3,
+    [436] = (syscall_t) sys_close_range,
+    [437] = (syscall_t) sys_openat2,
+    [438] = (syscall_t) syscall_silent_stub, // pidfd_getfd
+    [439] = (syscall_t) sys_faccessat2,
+    [452] = (syscall_t) sys_fchmodat2,
 };
 
 #define NUM_SYSCALLS (sizeof(syscall_table) / sizeof(syscall_table[0]))

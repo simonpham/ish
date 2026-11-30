@@ -72,24 +72,24 @@ struct cpu_state {
     // Exclusive monitor for LDXR/STXR atomicity
     uint64_t excl_addr;   // Guest address from last LDXR (0xFFFFFFFF = invalid)
     uint64_t excl_val;    // Value loaded by last LDXR
-    uint64_t excl_val2;   // Second value loaded by last LDXP (pair exclusives)
 
     // For the page fault handler
     addr_t segfault_addr;
     bool segfault_was_write;
-    // [T-ish-precise-fault-pc] pc tracks block starts only. On an INT_GPF the
-    // run loop decodes the faulting instruction's address into
-    // segfault_precise_pc (0 if unknown) and keeps pc == segfault_block_pc, so
-    // the kernel's fault heuristics see what they always saw; the SIGSEGV and
-    // any resume use the precise pc.
-    addr_t segfault_block_pc;
-    addr_t segfault_precise_pc;
 
     dword_t trapno;
 
     // Access atomically
     bool *poked_ptr;
     bool _poked;
+
+    // Exclusive monitor for LDXP/STXP pair atomicity.
+    // Keep these after the crash-handler-sensitive fields above so the
+    // hard-coded crash offsets used in main.c stay stable.
+    uint64_t excl_pair_addr;
+    uint64_t excl_pair_val_lo;
+    uint64_t excl_pair_val_hi;
+    uint32_t excl_pair_size;
 };
 
 #ifndef CPU_OFFSET
@@ -125,13 +125,13 @@ static inline void arm64_sync_nzcv(struct cpu_state *cpu) {
                 ((cpu->cf & 1) << 29) | ((cpu->vf & 1) << 28);
 }
 
-// Collapse flags (for compatibility with x86 interface)
+// Collapse flags (no-op for canonical ARM64 NZCV state)
 static inline void collapse_flags(struct cpu_state *cpu) {
     // ARM64 flags are always in their canonical form
     (void)cpu;
 }
 
-// Expand flags (for compatibility with x86 interface)
+// Expand flags (no-op for canonical ARM64 NZCV state)
 static inline void expand_flags(struct cpu_state *cpu) {
     // ARM64 flags are always in their canonical form
     (void)cpu;

@@ -1,5 +1,7 @@
 #include <sys/stat.h>
 #include <inttypes.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include "kernel/calls.h"
 #include "fs/proc.h"
@@ -18,7 +20,7 @@ static int proc_show_stat(struct proc_entry *UNUSED(entry), struct proc_data *bu
 
     // calculate btime (boot time in seconds since epoch) by subtracting uptime from current time
     struct uptime_info uptime = get_uptime();
-    struct timespec uptime_ts = {.tv_sec = uptime.uptime_ticks / 100, .tv_nsec = uptime.uptime_ticks % 100};
+    struct timespec uptime_ts = {.tv_sec = uptime.uptime_ticks, .tv_nsec = 0};
     struct timespec boot_time = timespec_subtract(timespec_now(CLOCK_REALTIME), uptime_ts);
     proc_printf(buf, "btime %ld\n", boot_time.tv_sec);
 
@@ -26,49 +28,49 @@ static int proc_show_stat(struct proc_entry *UNUSED(entry), struct proc_data *bu
 }
 
 static int proc_show_cpuinfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    unsigned cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned cpus = PLATFORM_GUEST_CPU_COUNT;
     { const char *e = getenv("ISH_FAKE_NCPU"); if (e) { int n = atoi(e); if (n > 0) cpus = n; } }
     for (unsigned i = 0; i < cpus; i++) {
         proc_printf(buf, "processor\t: %u\n", i);
-#ifdef GUEST_ARM64
-        // ARM64 format
         proc_printf(buf, "BogoMIPS\t: 48.00\n");
-        // Include crypto features that iSH ARM64 emulates
-        proc_printf(buf, "Features\t: fp asimd evtstrm aes pmull atomics\n");
+        // Keep /proc/cpuinfo aligned with AT_HWCAP: report only the conservative
+        // baseline until optional crypto/LSE helpers are coverage-clean.
+        proc_printf(buf, "Features\t: fp asimd evtstrm\n");
         proc_printf(buf, "CPU implementer\t: 0x00\n");
         proc_printf(buf, "CPU architecture: 8\n");
         proc_printf(buf, "CPU variant\t: 0x0\n");
         proc_printf(buf, "CPU part\t: 0x000\n");
         proc_printf(buf, "CPU revision\t: 0\n");
-#else
-        // x86 format
-        proc_printf(buf, "vendor_id\t: iSH\n");
-#endif
         proc_printf(buf, "\n");
     }
     return 0;
 }
 
 static void show_kb(struct proc_data *buf, const char *name, uint64_t value) {
-    proc_printf(buf, "%s%8"PRIu64" kB\n", name, value / 1000);
+    proc_printf(buf, "%s%8"PRIu64" kB\n", name, value / 1024);
 }
 
 static int proc_show_meminfo(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     struct mem_usage usage = get_mem_usage();
-#if defined(GUEST_ARM64)
     // Cap reported memory to match sys_sysinfo limit.
     // Reporting full host RAM (e.g. 24GB) causes V8 to set heap_size_limit=4GB
     // which exhausts the emulator's limited address space.
     #define MEMINFO_MAX_RAM (4ULL * 1024 * 1024 * 1024)
     if (usage.total > MEMINFO_MAX_RAM)
         usage.total = MEMINFO_MAX_RAM;
+#if ANON_MMAP_LIMIT_PAGES > 0
+    extern _Atomic long anon_page_count;
+    long used_pages = atomic_load(&anon_page_count);
+    uint64_t used_bytes = (uint64_t)(used_pages > 0 ? used_pages : 0) * 4096;
+    usage.free = used_bytes < usage.total ? usage.total - used_bytes : 0;
+#else
     if (usage.free > MEMINFO_MAX_RAM)
         usage.free = MEMINFO_MAX_RAM;
 #endif
     show_kb(buf, "MemTotal:       ", usage.total);
     show_kb(buf, "MemFree:        ", usage.free);
-    show_kb(buf, "MemShared:      ", usage.free);
-    // a bunch of crap busybox top needs to see or else it gets stack garbage
+    show_kb(buf, "MemShared:      ", 0);
+    // a bunch of fields busybox top expects to see.
     show_kb(buf, "Shmem:          ", 0);
     show_kb(buf, "Buffers:        ", 0);
     show_kb(buf, "Cached:         ", 0);
@@ -85,7 +87,7 @@ static int proc_show_meminfo(struct proc_entry *UNUSED(entry), struct proc_data 
 static int proc_show_uptime(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     struct uptime_info uptime_info = get_uptime();
     unsigned long uptime = uptime_info.uptime_ticks;
-    proc_printf(buf, "%lu.%lu %lu.%lu\n", uptime / 100, uptime % 100, uptime / 100, uptime % 100);
+    proc_printf(buf, "%lu.00 %lu.00\n", uptime, uptime);
     return 0;
 }
 
@@ -153,6 +155,32 @@ struct proc_dir_entry proc_root_entries[] = {
     {"version", .show = proc_show_version},
 };
 #define PROC_ROOT_LEN sizeof(proc_root_entries)/sizeof(proc_root_entries[0])
+
+bool proc_root_lookup(const char *name, struct proc_entry *entry) {
+    // Static entries (including self) retain their original identity/index.
+    for (size_t i = 0; i < PROC_ROOT_LEN; i++) {
+        if (!strcmp(name, proc_root_entries[i].name)) {
+            *entry = (struct proc_entry) {.meta = &proc_root_entries[i], .index = i};
+            return true;
+        }
+    }
+    // Match exactly the decimal names emitted by proc_pid_getname. Reject
+    // signs, leading zeroes and overflow before touching the PID table.
+    if (name[0] < '1' || name[0] > '9')
+        return false;
+    dword_t pid = 0;
+    for (const char *p = name; *p; p++) {
+        if (*p < '0' || *p > '9' || pid > (MAX_PID - (*p - '0')) / 10)
+            return false;
+        pid = pid * 10 + (*p - '0');
+    }
+    lock(&pids_lock);
+    bool exists = pid_get_task(pid) != NULL;
+    unlock(&pids_lock);
+    if (exists)
+        *entry = (struct proc_entry) {.meta = &proc_pid, .index = pid + PROC_ROOT_LEN - 1, .pid = pid};
+    return exists;
+}
 
 static bool proc_root_readdir(struct proc_entry *UNUSED(entry), unsigned long *index, struct proc_entry *next_entry) {
     if (*index < PROC_ROOT_LEN) {

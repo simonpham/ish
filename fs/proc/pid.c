@@ -31,9 +31,23 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
+    // pids_lock keeps task/sighand alive. Snapshot signals separately: signal
+    // delivery holds sighand while writing a frame, and stack growth asks for
+    // rlimit under group->lock. Holding group (or general) while acquiring
+    // sighand reverses that order and can freeze all PID operations.
+    lock(&task->sighand->lock);
+    uint32_t pending = task->pending & 0xffffffff;
+    uint32_t blocked = task->blocked & 0xffffffff;
+    uint32_t ignored = 0, caught = 0;
+    for (int i = 0; i < 32; i++) {
+        if (task->sighand->action[i].handler == SIG_IGN_)
+            ignored |= 1u << i;
+        else if (task->sighand->action[i].handler != SIG_DFL_)
+            caught |= 1u << i;
+    }
+    unlock(&task->sighand->lock);
     lock(&task->general_lock);
     lock(&task->group->lock);
-    lock(&task->sighand->lock);
 
     proc_printf(buf, "%d ", task->pid);
     proc_printf(buf, "(%.16s) ", task->comm);
@@ -72,23 +86,15 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     proc_printf(buf, "%ld ", 0l); // rss
     proc_printf(buf, "%lu ", 0l); // rss limit
 
-    // bunch of shit that can only be accessed by a debugger
+    // Fields that require debugger-only/kernel-internal address details.
     proc_printf(buf, "%lu ", 0l); // startcode
     proc_printf(buf, "%lu ", 0l); // endcode
     proc_printf(buf, "%lu ", task->mm ? task->mm->stack_start : 0);
     proc_printf(buf, "%lu ", 0l); // kstkesp
     proc_printf(buf, "%lu ", 0l); // kstkeip
 
-    proc_printf(buf, "%lu ", (unsigned long) task->pending & 0xffffffff);
-    proc_printf(buf, "%lu ", (unsigned long) task->blocked & 0xffffffff);
-    uint32_t ignored = 0;
-    uint32_t caught = 0;
-    for (int i = 0; i < 32; i++) {
-        if (task->sighand->action[i].handler == SIG_IGN_)
-            ignored |= 1l << i;
-        else if (task->sighand->action[i].handler != SIG_DFL_)
-            caught |= 1l << i;
-    }
+    proc_printf(buf, "%lu ", (unsigned long) pending);
+    proc_printf(buf, "%lu ", (unsigned long) blocked);
     proc_printf(buf, "%lu ", (unsigned long) ignored);
     proc_printf(buf, "%lu ", (unsigned long) caught);
 
@@ -100,7 +106,6 @@ static int proc_pid_stat_show(struct proc_entry *entry, struct proc_data *buf) {
     // that's enough for now
     proc_printf(buf, "\n");
 
-    unlock(&task->sighand->lock);
     unlock(&task->group->lock);
     unlock(&task->general_lock);
     proc_put_task(task);
@@ -271,7 +276,7 @@ static int proc_pid_maps_show(struct proc_entry *entry, struct proc_data *buf) {
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
-    lock(&task->general_lock);   // [T-ish-exit-mm-general-lock]
+    lock(&task->general_lock);
     proc_maps_dump(task, buf);
     unlock(&task->general_lock);
     proc_put_task(task);
@@ -282,8 +287,9 @@ static ssize_t proc_pid_mem_pread(struct proc_entry *entry, struct proc_data *bu
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
-    lock(&task->general_lock);   // [T-ish-exit-mm-general-lock]
-    int result = user_read_task(task, (addr_t)offset, buf->data, buf->size);
+    lock(&task->general_lock);
+    int result = task->mem == NULL ? -1 :
+        user_read_task(task, (addr_t)offset, buf->data, buf->size);
     unlock(&task->general_lock);
     proc_put_task(task);
     return result ? -1 : buf->size;
@@ -293,11 +299,23 @@ static ssize_t proc_pid_mem_pwrite(struct proc_entry *entry, struct proc_data *b
     struct task *task = proc_get_task(entry);
     if (task == NULL)
         return _ESRCH;
-    lock(&task->general_lock);   // [T-ish-exit-mm-general-lock]
-    int result = user_write_task_ptrace(task, (addr_t)offset, buf->data, buf->size);
+    lock(&task->general_lock);
+    int result = task->mem == NULL ? -1 :
+        user_write_task_ptrace(task, (addr_t)offset, buf->data, buf->size);
     unlock(&task->general_lock);
     proc_put_task(task);
     return result ? -1 : buf->size;
+}
+
+static int proc_pid_mem_seek(struct proc_entry *UNUSED(entry), qword_t *position,
+        off_t_ off, int whence) {
+    if (whence == LSEEK_SET)
+        *position = (qword_t) off;
+    else if (whence == LSEEK_CUR)
+        *position += (qword_t) off;
+    else
+        return _EINVAL;
+    return 0;
 }
 
 
@@ -312,14 +330,12 @@ static bool proc_pid_fd_readdir(struct proc_entry *entry, unsigned long *index, 
     // proc_entry_getname (EXC_BAD_ACCESS at 0x10). No task = no more entries.
     if (task == NULL)
         return false;
-    // Retain the fdtable, then drop pids_lock BEFORE taking files->lock, to
-    // avoid the pids_lock -> files->lock ordering (proc_get_task holds
-    // pids_lock). Other paths take files->lock and then pids_lock (e.g. via
-    // proc_entry_stat); holding both here in the opposite order deadlocked
-    // claude-cli startup when 20+ bun workers scan /proc/self/fd at once.
+    // Retain the fdtable, then drop pids_lock before taking files->lock. Other
+    // paths take those locks in the opposite order, so overlapping them here
+    // can deadlock concurrent /proc/<pid>/fd scans.
     struct fdtable *files = task->files;
     files->refcount++;
-    proc_put_task(task); // releases pids_lock
+    proc_put_task(task);
     lock(&files->lock);
     while (*index < files->size && files->files[*index] == NULL)
         (*index)++;
@@ -411,7 +427,8 @@ struct proc_children proc_pid_children = PROC_CHILDREN({
     {"exe", S_IFLNK, .readlink = proc_pid_exe_readlink},
     {"fd", S_IFDIR, .readdir = proc_pid_fd_readdir},
     {"maps", .show = proc_pid_maps_show},
-    {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite},
+    {"mem", .pread = proc_pid_mem_pread, .pwrite = proc_pid_mem_pwrite,
+        .seek = proc_pid_mem_seek},
     {"stat", .show = proc_pid_stat_show},
     {"statm", .show = proc_pid_statm_show},
     {"task", S_IFDIR, .readdir = proc_pid_task_readdir},

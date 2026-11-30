@@ -7,7 +7,19 @@
 
 #define FIBER_INITIAL_HASH_SIZE (1 << 10)
 #define FIBER_CACHE_SIZE (1 << 12)  // 4096 entries
-#define FIBER_PAGE_HASH_SIZE (1 << 14)  // ~4-5 blocks per bucket on big programs; invalidation walks a bucket
+#define FIBER_PAGE_HASH_SIZE (1 << 10)
+
+// Keep insertion, resize and lookup on the same bucket mapping. ARM64 PCs
+// are four-byte aligned; raw address modulo a power-of-two table leaves
+// three quarters of its buckets unused. Fold page bits too, so mappings at
+// the same in-page offset do not all share a chain. Other guests keep their
+// byte-address hash. This changes neither table capacity nor block lifetime.
+static inline size_t fiber_block_hash(addr_t addr, size_t size) {
+#ifdef GUEST_ARM64
+    addr = (addr >> 2) ^ (addr >> PAGE_BITS);
+#endif
+    return addr % size;
+}
 
 struct asbestos {
     // there is one asbestos per address space
@@ -28,8 +40,9 @@ struct asbestos {
     } *page_hash;
 
     // Incremented on every block invalidation; used to invalidate persistent
-    // per-thread block caches (which may hold pointers to jetsam'd blocks)
-    unsigned invalidate_gen;
+    // per-thread block caches (which may hold pointers to jetsam'd blocks).
+    // Atomic because readers check it without asbestos->lock in the hot JIT path.
+    _Atomic unsigned invalidate_gen;
 
     // Number of threads currently inside cpu_run_to_interrupt.
     // When 1, we can skip jetsam_lock (no other thread to synchronize with).
@@ -48,7 +61,7 @@ struct asbestos {
     lock_t lock;
     wrlock_t jetsam_lock;
 #ifdef ISH_JIT
-    void *jit_ctxs;             // guest-arm64/jit.c: per-module contexts of this address space
+    void *jit_ctxs;
 #endif
 };
 
@@ -65,6 +78,12 @@ struct fiber_block {
     unsigned long *jump_ip[2];
     // original values of *jump_ip[]
     unsigned long old_jump_ip[2];
+#ifdef GUEST_ARM64
+    // True while jump_ip[i] still contains an ARM64 fake IP. Once patched to a
+    // whole-block code pointer, the C dispatcher can skip lock-heavy chaining
+    // attempts for that slot.
+    bool jump_ip_is_fake[2];
+#endif
     // blocks that jump to this block
     struct list jumps_from[2];
 
@@ -79,22 +98,24 @@ struct fiber_block {
     bool is_jetsam;
 
 #ifdef ISH_JIT
-    // Native code (guest-arm64/jit.c). native_link[i]: the patchable
-    // instruction in the native exit for jump_ip[i] (nop, or a direct branch
-    // into the chained successor); native_link_orig[i]: what a link replaced.
     uint32_t *native_link[2];
     uint32_t native_link_orig[2];
-    uint32_t *native_loop;      // self-loop block: head of the promoted loop body
-    uintptr_t native_entry;     // hot entry of the native code at code[0], 0 if none
-    void *jit_ctx;              // PIC: module context the native code runs with (x29)
-    unsigned jit_idx;           // PIC: its translation's slot in that context
+    uint32_t *native_loop;
+    uintptr_t native_entry;
+    void *jit_ctx;
+    unsigned jit_idx;
 #endif
-
     unsigned long code[];
 };
 
 // High-bit tracing: detect emulation bugs that leave bits 32+ dirty in guest regs
 extern volatile bool g_trace_highbits;
+
+// Optional per-guest-PC trace hooks (used for targeted replay debugging).
+extern volatile bool g_trace_guest_pc;
+void asbestos_set_trace_pcs(const char *spec);
+void asbestos_set_trace_gate(const char *pc_spec, const char *x4_spec, const char *budget_spec);
+bool asbestos_should_trace_guest_pc(addr_t pc);
 
 // Create a new asbestos
 struct asbestos *asbestos_new(struct mmu *mmu);

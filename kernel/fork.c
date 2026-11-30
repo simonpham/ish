@@ -233,6 +233,14 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
             goto fail_free_fs;
     }
 
+    // Linux keeps sigaltstack state per thread. fork-style children inherit the
+    // parent's alternate stack, but clone(CLONE_VM) children (normal pthreads,
+    // including Go M threads) start with it disabled unless CLONE_VFORK is used.
+    if ((flags & CLONE_VM_) && !(flags & CLONE_VFORK_)) {
+        task->altstack = 0;
+        task->altstack_size = 0;
+    }
+
     struct tgroup *old_group = task->group;
     lock(&pids_lock);
     lock(&old_group->lock);
@@ -248,7 +256,7 @@ static int copy_task(struct task *task, dword_t flags, addr_t stack, addr_t ptid
     if (flags & CLONE_SETTLS_) {
 #if defined(GUEST_ARM64)
         // On ARM64, the TLS argument is the actual TLS pointer value (for TPIDR_EL0),
-        // not a pointer to a descriptor structure like x86.
+        // not a pointer to a descriptor structure.
         task->cpu.tls_ptr = tls_addr;
 #else
         err = task_set_thread_area(task, tls_addr);
@@ -341,24 +349,17 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
         send_signal(current, SIGTRAP_, SIGINFO_NIL);
     }
 
-    // Starting the thread can fail when the host is out of thread resources
-    // (each guest thread costs a host thread plus its stack). Report it to the
-    // guest as clone() failing -- the alternative is a task that exists but
-    // never runs, and a vfork parent that waits on it forever.
-    // [T-ish-jit-oom-abort]
     int start_err = task_start(task);
     if (start_err >= 0)
         atomic_fetch_add(&ish_guest_forks, 1);   // [T-ish-cpu-top]
     if (start_err < 0) {
         if (flags & CLONE_VFORK_) {
-            lock(&task->general_lock);
             task->vfork = NULL;
-            unlock(&task->general_lock);
             cond_destroy(&vfork.cond);
         }
-        lock(&pids_lock);
-        task_destroy(task);
-        unlock(&pids_lock);
+        task_discard_unstarted(task);
+        if (flags & CLONE_VFORK_)
+            pthread_mutex_destroy(&vfork.lock.m);
         return start_err;
     }
 
@@ -377,27 +378,24 @@ dword_t sys_clone(dword_t flags, addr_t stack, addr_t ptid, addr_t tls, addr_t c
     return pid;
 }
 
-// Linux clone3 clone_args structure (uapi/linux/sched.h). All fields u64.
-// We read only the subset iSH's sys_clone supports.
 struct clone_args_ {
-    uint64_t flags;         // CLONE_* flags (NOT combined with exit_signal)
-    uint64_t pidfd;         // ptr: where to store pidfd (unsupported → ignored)
-    uint64_t child_tid;     // ptr for CLONE_CHILD_SETTID/CLEARTID
-    uint64_t parent_tid;    // ptr for CLONE_PARENT_SETTID
-    uint64_t exit_signal;   // signal delivered to parent on exit
-    uint64_t stack;         // lowest byte of the child stack region
-    uint64_t stack_size;    // size of the child stack region
-    uint64_t tls;           // new TLS value for CLONE_SETTLS
-    uint64_t set_tid;       // ptr to pid array (unsupported)
-    uint64_t set_tid_size;
-    uint64_t cgroup;
+    qword_t flags;
+    qword_t pidfd;
+    qword_t child_tid;
+    qword_t parent_tid;
+    qword_t exit_signal;
+    qword_t stack;
+    qword_t stack_size;
+    qword_t tls;
+    qword_t set_tid;
+    qword_t set_tid_size;
+    qword_t cgroup;
 };
 
-dword_t sys_clone3(addr_t args_addr, dword_t size) {
-    STRACE("clone3(0x%x, %d)", args_addr, size);
-    // The first two u64 fields (flags, pidfd) were present since the initial
-    // clone3 ABI; require at least up to `tls` for anything meaningful.
-    if (size < offsetof(struct clone_args_, tls) + sizeof(uint64_t))
+dword_t sys_clone3(addr_t args_addr, size_t size) {
+    STRACE("clone3(%#llx, %llu)", (unsigned long long)args_addr, (unsigned long long)size);
+
+    if (size < offsetof(struct clone_args_, exit_signal) + sizeof(qword_t))
         return _EINVAL;
     if (size > sizeof(struct clone_args_))
         size = sizeof(struct clone_args_);
@@ -406,19 +404,17 @@ dword_t sys_clone3(addr_t args_addr, dword_t size) {
     if (user_read(args_addr, &args, size))
         return _EFAULT;
 
-    // clone3 keeps exit_signal separate from flags; the legacy sys_clone
-    // expects it OR'd into the low byte. Fold it back in.
-    dword_t flags = (dword_t)args.flags | ((dword_t)args.exit_signal & CSIGNAL_);
+    if (args.pidfd != 0 || args.set_tid != 0 || args.set_tid_size != 0 || args.cgroup != 0)
+        return _EINVAL;
+    if (args.exit_signal & ~0xffULL)
+        return _EINVAL;
 
-    // clone3 passes the *base* of the stack region; the child SP is the top
-    // (stack + stack_size). Legacy clone passes the top directly. A zero
-    // stack means "share/copy the parent stack" (fork-like) — pass 0 through.
-    addr_t child_sp = 0;
-    if (args.stack != 0)
-        child_sp = (addr_t)(args.stack + args.stack_size);
+    addr_t stack = (addr_t) args.stack;
+    if (args.stack_size != 0)
+        stack += (addr_t) args.stack_size;
 
-    return sys_clone(flags, child_sp, (addr_t)args.parent_tid,
-                     (addr_t)args.tls, (addr_t)args.child_tid);
+    dword_t flags = (dword_t) args.flags | (dword_t) args.exit_signal;
+    return sys_clone(flags, stack, (addr_t) args.parent_tid, (addr_t) args.tls, (addr_t) args.child_tid);
 }
 
 dword_t sys_fork() {

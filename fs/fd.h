@@ -1,6 +1,7 @@
 #ifndef FD_H
 #define FD_H
 #include <dirent.h>
+#include <sys/stat.h>
 #include "kernel/memory.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -62,16 +63,16 @@ struct fd {
             uint8_t unix_name_len;
             char unix_name[108];
             struct fd *unix_peer; // locked by peer_lock, for simplicity
-            // AF_NETLINK stub: the write end of the backing socketpair
-            // (-1 for every non-netlink socket), the groups bind() asked
-            // for, and whether a dump whose replies did not all fit the
-            // queue is still owed its NLMSG_DONE, and the receive timeout.
-            // See fs/sock.c.
+            // AF_NETLINK stub (fs/sock.c): the write end of the backing
+            // socketpair (-1 for every non-netlink socket), the port and the
+            // groups bind() asked for, and whether a dump whose replies did
+            // not all fit the queue is still owed its NLMSG_DONE.
             int netlink_peer_fd;
-            uint32_t netlink_groups;
+            uint32_t netlink_port, netlink_groups;
+            bool netlink_bound;
+            struct list netlink_link;
             uint32_t netlink_owe_seq;
             bool netlink_owe_done;
-            long netlink_rcvtimeo_ms; // SO_RCVTIMEO; 0 = wait
             cond_t unix_got_peer;
             // Queue of struct scm for sending file descriptors
             // locked by fd->lock
@@ -155,8 +156,20 @@ int fd_setflags(struct fd *fd, int flags);
 #define NAME_MAX 255
 struct dir_entry {
     qword_t inode;
+    byte_t type; // Linux DT_* dirent type, or DT_UNKNOWN when unavailable
     char name[NAME_MAX + 1];
 };
+
+static inline byte_t dirent_type_from_mode(mode_t_ mode) {
+    if (S_ISREG(mode)) return DT_REG;
+    if (S_ISDIR(mode)) return DT_DIR;
+    if (S_ISLNK(mode)) return DT_LNK;
+    if (S_ISCHR(mode)) return DT_CHR;
+    if (S_ISBLK(mode)) return DT_BLK;
+    if (S_ISFIFO(mode)) return DT_FIFO;
+    if (S_ISSOCK(mode)) return DT_SOCK;
+    return DT_UNKNOWN;
+}
 
 #define LSEEK_SET 0
 #define LSEEK_CUR 1
@@ -207,6 +220,8 @@ struct fdtable {
     unsigned size;
     struct fd **files;
     bits_t *cloexec;
+    // Protected by lock; never wrap a slot's publication identity.
+    uint64_t *generation;
     lock_t lock;
 };
 
@@ -218,7 +233,20 @@ void fdtable_do_cloexec(struct fdtable *table);
 struct fd *fdtable_get(struct fdtable *table, fd_t f);
 
 struct fd *f_get(fd_t f);
+// Lookup + retain under the table lock. Caller must fd_close() the result.
 struct fd *f_get_retained(fd_t f);
+// Pins the publishing table, not the object. Keep an independent fd reference
+// until rollback/release. Initialize to zero; release on every successful path.
+struct fd_install_token {
+    struct fdtable *table;
+    fd_t slot;
+    uint64_t generation;
+    struct fd *expected;
+};
+fd_t f_install_owned(struct fd *fd, int flags, struct fd_install_token *token);
+// Roll back only this publication, and consume the token even on mismatch.
+bool f_uninstall(struct fd_install_token *token);
+void f_install_release(struct fd_install_token *token);
 // steals a reference to the fd, gives it to the table on success and destroys it on error
 // flags is checked for O_CLOEXEC and O_NONBLOCK
 fd_t f_install(struct fd *fd, int flags);

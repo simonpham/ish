@@ -11,6 +11,8 @@
 #import "UIApplication+OpenURL.h"
 #import "NSObject+SaneKVO.h"
 
+#include <math.h>
+
 struct rowcol {
     int row;
     int col;
@@ -31,11 +33,13 @@ struct rowcol {
 }
 @end
 
-@interface TerminalView ()
+@interface TerminalView () <UIEditMenuInteractionDelegate>
 
 @property (nonatomic) NSMutableArray<UIKeyCommand *> *keyCommands;
 @property ScrollbarView *scrollbarView;
 @property (nonatomic) BOOL terminalFocused;
+@property (nonatomic) BOOL updatingTerminalScroll;
+@property UIEditMenuInteraction *terminalEditMenu API_AVAILABLE(ios(16.0));
 
 @property (nullable) NSString *markedText;
 @property (nullable) NSString *selectedText;
@@ -62,7 +66,17 @@ struct rowcol {
     scrollbarView.delegate = self;
     scrollbarView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     scrollbarView.bounces = NO;
+    scrollbarView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    self.clipsToBounds = YES;
     [self addSubview:scrollbarView];
+#if USE_XTERM_RENDERER
+    UILongPressGestureRecognizer *selectionGesture = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(selectTerminalText:)];
+    [self addGestureRecognizer:selectionGesture];
+    if (@available(iOS 16.0, *)) {
+        self.terminalEditMenu = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+        [self addInteraction:self.terminalEditMenu];
+    }
+#endif
 
     UserPreferences *prefs = UserPreferences.shared;
     [prefs observe:@[@"capsLockMapping", @"optionMapping", @"backtickMapEscape", @"overrideControlSpace"]
@@ -80,9 +94,20 @@ struct rowcol {
 
     self.markedRange = [UITextRange new];
     self.selectedRange = [UITextRange new];
+
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self
+               selector:@selector(applicationDidBecomeActive:)
+                   name:UIApplicationDidBecomeActiveNotification
+                 object:UIApplication.sharedApplication];
+    [center addObserver:self
+               selector:@selector(applicationWillResignActive:)
+                   name:UIApplicationWillResignActiveNotification
+                 object:UIApplication.sharedApplication];
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     self.terminal = nil;
 }
 
@@ -95,7 +120,7 @@ struct rowcol {
     }
 }
 
-static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight", @"newScrollTop", @"openLink"};
+static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight", @"newScrollTop", @"openLink", @"selectionChanged"};
 
 - (void)setTerminal:(Terminal *)terminal {
     if (_terminal) {
@@ -104,13 +129,15 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
     }
 
     _terminal = terminal;
+    self.selectedText = nil;
+    if (_terminal == nil)
+        return;
+    [self _updateStyle];
     [_terminal addObserver:self forKeyPath:@"loaded" options:NSKeyValueObservingOptionInitial context:nil];
-    if (_terminal.loaded)
-        [self installTerminalView];
+    [self installTerminalView];
 }
 
 - (void)installTerminalView {
-    NSAssert(_terminal.loaded, @"should probably not be installing a non-loaded terminal");
     UIView *superview = self.terminal.webView.superview;
     if (superview != nil) {
         NSAssert(superview == self.scrollbarView, @"installing terminal that is already installed elsewhere");
@@ -118,7 +145,8 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
     }
 
     WKWebView *webView = _terminal.webView;
-    _terminal.enableVoiceOverAnnounce = YES;
+    if (_terminal.loaded)
+        _terminal.enableVoiceOverAnnounce = YES;
     webView.scrollView.scrollEnabled = NO;
     webView.scrollView.delaysContentTouches = NO;
     webView.scrollView.canCancelContentTouches = NO;
@@ -156,27 +184,32 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 - (void)_updateStyle {
     NSAssert(NSThread.isMainThread, @"This method needs to be called on the main thread");
-    if (!self.terminal.loaded)
-        return;
     UserPreferences *prefs = [UserPreferences shared];
-    if (_overrideFontSize == prefs.fontSize.doubleValue)
-        _overrideFontSize = 0;
     Palette *palette = prefs.palette;
     if (self.overrideAppearance != OverrideAppearanceNone) {
         palette = self.overrideAppearance == OverrideAppearanceLight ? prefs.theme.lightPalette : prefs.theme.darkPalette;
     }
+    UIColor *backgroundColor = [[UIColor alloc] ish_initWithHexString:palette.backgroundColor];
+    self.backgroundColor = backgroundColor;
+    self.scrollbarView.backgroundColor = backgroundColor;
+    if (_overrideFontSize == prefs.fontSize.doubleValue)
+        _overrideFontSize = 0;
     NSMutableDictionary<NSString *, id> *themeInfo = [@{
         @"fontFamily": prefs.fontFamily,
         @"fontSize": @(self.effectiveFontSize),
         @"foregroundColor": palette.foregroundColor,
         @"backgroundColor": palette.backgroundColor,
+        @"cursorColor": palette.cursorColor ?: palette.foregroundColor,
         @"blinkCursor": @(prefs.blinkCursor),
         @"cursorShape": prefs.htermCursorShape,
     } mutableCopy];
-    if (prefs.palette.colorPaletteOverrides) {
+    if (palette.colorPaletteOverrides) {
         themeInfo[@"colorPaletteOverrides"] = palette.colorPaletteOverrides;
     }
     NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:themeInfo options:0 error:nil] encoding:NSUTF8StringEncoding];
+    self.terminal.bootstrapStyleJSON = json;
+    if (!self.terminal.loaded)
+        return;
     [self.terminal.webView evaluateJavaScript:[NSString stringWithFormat:@"exports.updateStyle(%@)", json] completionHandler:^(id result, NSError *error){
         [self updateFloatingCursorSensitivity];
     }];
@@ -200,6 +233,18 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 #pragma mark Focus and scrolling
 
+- (BOOL)terminalShouldRenderFocused {
+    if (self.window == nil)
+        return NO;
+    if (@available(iOS 13.0, *))
+        return self.window.windowScene.activationState == UISceneActivationStateForegroundActive;
+    return UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+}
+
+- (void)syncTerminalRenderFocus {
+    self.terminalFocused = self.terminalShouldRenderFocused;
+}
+
 - (void)setTerminalFocused:(BOOL)terminalFocused {
     _terminalFocused = terminalFocused;
     NSString *script = terminalFocused ? @"exports.setFocused(true)" : @"exports.setFocused(false)";
@@ -207,18 +252,24 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 }
 
 - (BOOL)becomeFirstResponder {
-    self.terminalFocused = YES;
+    [self syncTerminalRenderFocus];
     [self reloadInputViews];
     return [super becomeFirstResponder];
 }
 - (BOOL)resignFirstResponder {
-    self.terminalFocused = NO;
+    [self syncTerminalRenderFocus];
     return [super resignFirstResponder];
 }
 - (void)windowDidBecomeKey:(NSNotification *)notif {
-    self.terminalFocused = YES;
+    [self syncTerminalRenderFocus];
 }
 - (void)windowDidResignKey:(NSNotification *)notif {
+    [self syncTerminalRenderFocus];
+}
+- (void)applicationDidBecomeActive:(NSNotification *)notif {
+    [self syncTerminalRenderFocus];
+}
+- (void)applicationWillResignActive:(NSNotification *)notif {
     self.terminalFocused = NO;
 }
 
@@ -250,24 +301,45 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
     if ([message.name isEqualToString:@"syncFocus"]) {
-        self.terminalFocused = self.terminalFocused;
+        [self syncTerminalRenderFocus];
     } else if ([message.name isEqualToString:@"focus"]) {
         if (!self.isFirstResponder) {
             [self becomeFirstResponder];
         }
     } else if ([message.name isEqualToString:@"newScrollHeight"]) {
-        self.scrollbarView.contentSize = CGSizeMake(0, [message.body doubleValue]);
+        if (![message.body isKindOfClass:NSNumber.class])
+            return;
+        CGFloat newHeight = [message.body doubleValue];
+        if (!isfinite(newHeight) || newHeight < 0)
+            return;
+        self.updatingTerminalScroll = YES;
+        self.scrollbarView.contentSize = CGSizeMake(0, newHeight);
+        self.updatingTerminalScroll = NO;
     } else if ([message.name isEqualToString:@"newScrollTop"]) {
+        if (![message.body isKindOfClass:NSNumber.class])
+            return;
         CGFloat newOffset = [message.body doubleValue];
+        if (!isfinite(newOffset) || newOffset < 0)
+            return;
+        newOffset = MIN(newOffset, MAX(0, self.scrollbarView.contentSize.height - self.scrollbarView.bounds.size.height));
         if (self.scrollbarView.contentOffset.y == newOffset)
             return;
+        self.updatingTerminalScroll = YES;
         [self.scrollbarView setContentOffset:CGPointMake(0, newOffset) animated:NO];
+        self.updatingTerminalScroll = NO;
     } else if ([message.name isEqualToString:@"openLink"]) {
-        [UIApplication openURL:message.body];
+        if ([message.body isKindOfClass:NSString.class])
+            [UIApplication openURL:message.body];
+    } else if ([message.name isEqualToString:@"selectionChanged"]) {
+        if ([message.body isKindOfClass:NSString.class])
+            self.selectedText = message.body;
     }
 }
 
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    // Terminal output updates the indicator, not the user's scroll position.
+    if (self.updatingTerminalScroll)
+        return;
     [self.terminal.webView evaluateJavaScript:[NSString stringWithFormat:@"exports.newScrollTop(%f)", scrollView.contentOffset.y] completionHandler:nil];
 }
 
@@ -373,7 +445,54 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 }
 
 - (void)copy:(id)sender {
-    [self.terminal.webView evaluateJavaScript:@"exports.copy()" completionHandler:nil];
+    [self.terminal.webView evaluateJavaScript:@"exports.copy()" completionHandler:^(id result, NSError *error) {
+        if (error == nil && [result isKindOfClass:NSString.class] && [result length] > 0)
+            UIPasteboard.generalPasteboard.string = result;
+    }];
+}
+
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+#if USE_XTERM_RENDERER
+    if (action == @selector(copy:))
+        return self.selectedText.length > 0;
+    if (action == @selector(selectAll:))
+        return self.terminal.loaded;
+#endif
+    return [super canPerformAction:action withSender:sender];
+}
+
+- (void)selectAll:(id)sender {
+    [self.terminal.webView evaluateJavaScript:@"exports.selectAll?.()" completionHandler:nil];
+}
+
+- (void)selectTerminalText:(UILongPressGestureRecognizer *)gesture {
+    if (!self.terminal.loaded)
+        return;
+    CGPoint point = [gesture locationInView:self.terminal.webView];
+    if (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged) {
+        self.scrollbarView.scrollEnabled = NO;
+        NSString *method = gesture.state == UIGestureRecognizerStateBegan ? @"beginSelection" : @"extendSelection";
+        NSString *script = [NSString stringWithFormat:@"exports.%@(%f,%f)", method, point.x, point.y];
+        [self.terminal.webView evaluateJavaScript:script completionHandler:nil];
+    } else if (gesture.state == UIGestureRecognizerStateEnded) {
+        self.scrollbarView.scrollEnabled = YES;
+        [self becomeFirstResponder];
+        CGPoint anchor = [gesture locationInView:self];
+        if (@available(iOS 16.0, *)) {
+            [self.terminalEditMenu presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:anchor]];
+        } else {
+            [UIMenuController.sharedMenuController showMenuFromView:self rect:CGRectMake(anchor.x, anchor.y, 1, 1)];
+        }
+    } else if (gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed) {
+        self.scrollbarView.scrollEnabled = YES;
+    }
+}
+
+- (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction menuForConfiguration:(UIEditMenuConfiguration *)configuration suggestedActions:(NSArray<UIMenuElement *> *)suggestedActions API_AVAILABLE(ios(16.0)) {
+    __weak TerminalView *view = self;
+    UIAction *copy = [UIAction actionWithTitle:@"Copy" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *action) { [view copy:nil]; }];
+    UIAction *selectAll = [UIAction actionWithTitle:@"Select All" image:nil identifier:nil handler:^(UIAction *action) { [view selectAll:nil]; }];
+    return [UIMenu menuWithChildren:@[copy, selectAll]];
 }
 
 - (void)clearScrollback:(UIKeyCommand *)command {
@@ -388,7 +507,12 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
             NSLog(@"error getting character size: %@", error);
             return;
         }
+        if (![charSizeRaw isKindOfClass:NSArray.class] || charSizeRaw.count < 2 ||
+            ![charSizeRaw[0] isKindOfClass:NSNumber.class] || ![charSizeRaw[1] isKindOfClass:NSNumber.class])
+            return;
         CGSize charSize = CGSizeMake([charSizeRaw[0] doubleValue], [charSizeRaw[1] doubleValue]);
+        if (!isfinite(charSize.width) || !isfinite(charSize.height) || charSize.width <= 0 || charSize.height <= 0)
+            return;
         double sensitivity = 0.5;
         self.floatingCursorSensitivity = CGSizeMake(charSize.width / sensitivity, charSize.height / sensitivity);
     }];

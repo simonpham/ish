@@ -4,15 +4,13 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-#if __APPLE__
-#include <malloc/malloc.h>
-#endif
 #include "kernel/calls.h"
 #include "kernel/mm.h"
 #include "kernel/futex.h"
 #include "kernel/ptrace.h"
 #include "fs/fd.h"
 #include "fs/tty.h"
+#include "platform/platform.h"
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
 #endif
@@ -45,6 +43,11 @@ static bool exit_tgroup(struct task *task) {
 
 void (*exit_hook)(struct task *task, int code) = NULL;
 
+#ifdef GUEST_ARM64
+extern void arm64_fusion_stats_dump_if_enabled(void);
+extern void arm64_block_stats_dump_if_enabled(void);
+#endif
+
 static struct task *find_new_parent(struct task *task) {
     struct task *new_parent;
     list_for_each_entry(&task->group->threads, new_parent, group_links) {
@@ -68,17 +71,34 @@ noreturn void do_exit(int status) {
     { extern void dump_wx_stats(void);
       static int wx_dumped = 0;
       if (!wx_dumped && current && current->pid == 1) { wx_dumped = 1; dump_wx_stats(); } }
+#ifdef GUEST_ARM64
+    arm64_fusion_stats_dump_if_enabled();
+    arm64_block_stats_dump_if_enabled();
+#endif
     // If this thread was already marked as leaked by the safety valve,
     // the group leader has finished exiting and the group struct may be
     // freed. Don't touch any shared state — just kill the host thread.
+    lock(&pids_lock);
     if (current->exiting) {
+        unlock(&pids_lock);
         current = NULL;
         pthread_exit(NULL);
     }
-    // [T-ish-exit-valve-progress] From here on this thread is leaving; tell
-    // do_exit_group's safety valve not to give up on it while it waits for
-    // pids_lock below.
+    // Claim cleanup before slow reporting/teardown. The group-exit safety
+    // valve must not unlink a thread that is already releasing its resources.
+    current->exiting = true;
+    // [T-ish-exit-valve-progress] Also tell do_exit_group's safety valve this
+    // thread is leaving, so it keeps waiting for it rather than leaking it.
     atomic_store(&current->exit_started, true);
+    unlock(&pids_lock);
+
+#ifdef ISH_JIT
+    // Before mm teardown: recordings need live module/context metadata. Only
+    // init writes the process-wide report, including exit() rather than just
+    // exit_group(); child exits must not truncate the shared recording.
+    if (current->pid == 1)
+        jit_report();
+#endif
 
     // Block SIGSEGV during exit to prevent cosmetic crashes from host
     // pthread stack unwinding (especially with many threads exiting at once).
@@ -98,38 +118,17 @@ noreturn void do_exit(int status) {
             futex_wake(clear_tid, 1);
     }
 
-    // release all our resources (may already be NULL if force-released by do_exit_group)
-    //
-    // [T-ish-exit-mm-general-lock] general_lock protects task->mm/task->mem
-    // against procfs: /proc/<pid>/{cmdline,environ,stat,statm,maps,mem} take
-    // general_lock, check task->mm, then read through task->mem holding only
-    // mem->lock as a READER. exec already swaps the mm under general_lock for
-    // exactly this reason (exec.c: "otherwise procfs might read the pointer
-    // before it's released and then try to lock it after it's released");
-    // do_exit did not, and never cleared task->mem at all. So a `ps` reading
-    // our entry could take mem->lock the instant mem_destroy unlocked it —
-    // pthread_rwlock_destroy returns EBUSY and wrlock_destroy traps (the
-    // mem_destroy+352 `brk #1` caught on device 2026-09-19) — or touch the
-    // freed mem (EXC_BAD_ACCESS at 0x38 = offsetof(struct mem, lock)). Both
-    // reproduce natively in under a second with a fork storm plus concurrent
-    // /proc readers (tests/regress/regress_proc_exit_race.sh).
-    //
-    // Publish "no memory" under general_lock FIRST, then destroy OUTSIDE it: a
-    // reader that got in before us holds general_lock for its whole read, so
-    // we cannot reach the destroy until it is done; a reader that comes after
-    // sees NULL and returns ESRCH-ish. Never destroy under general_lock —
-    // mem_destroy closes fds and may take other locks.
-    if (current->mm != NULL) {
-        lock(&current->general_lock);
-        struct mm *mm = current->mm;
-        current->mm = NULL;
-        current->mem = NULL;
-        unlock(&current->general_lock);
-        mm_release_from(mm, "do_exit");
-        // [T-ish-mm-leak-refcount-handoff] We just released it, so the pthread
-        // cleanup handler must NOT release again.
-        current->mm_release_deferred = false;
-    }
+    // Unpublish under the same lock used by procfs before destroying mm
+    // (OpenMinis 80e444f1). Keep release outside general_lock: memory teardown
+    // may take other locks. Preserve our cleanup-handler ownership handoff.
+    lock(&current->general_lock);
+    struct mm *exiting_mm = current->mm;
+    current->mm = NULL;
+    current->mem = NULL;
+    current->mm_release_deferred = false;
+    unlock(&current->general_lock);
+    if (exiting_mm != NULL)
+        mm_release_from(exiting_mm, "do_exit");
     if (current->files != NULL) {
         fdtable_release(current->files);
         current->files = NULL;
@@ -161,7 +160,6 @@ noreturn void do_exit(int status) {
 
     // the actual freeing needs pids_lock
     lock(&pids_lock);
-    current->exiting = true;
     // release the sighand (may already be NULL if another thread in the group
     // exited concurrently and released it, e.g. after safety-valve SIGUSR1)
     if (current->sighand != NULL) {
@@ -201,6 +199,10 @@ noreturn void do_exit(int status) {
 
         if (parent == NULL) {
             // init died
+            printk("GUEST_SHUTDOWN: pid=%d leader=%d status=%d (no parent)\n",
+                   current->pid, leader->pid, status);
+            if (exit_hook != NULL)
+                exit_hook(current, status);
             halt_system();
         } else {
             leader->zombie = true;
@@ -219,17 +221,20 @@ noreturn void do_exit(int status) {
                 send_signal(parent, leader->exit_signal, info);
         }
 
-        if (exit_hook != NULL)
+        if (parent != NULL && exit_hook != NULL)
             exit_hook(current, status);
     skip_zombie_notify: ;
     }
 
     vfork_notify(current);
-    if (current != leader) {
-        struct task *self = current;
-        current = NULL;  // Clear before destroy to prevent dangling access
+    struct task *self = current;
+    // Normal exit has already released mm (no deferred cleanup ownership).
+    // Once pids_lock is dropped, the parent can reap even a group leader and
+    // free/reuse its struct before pthread cleanup runs. Never leave that
+    // cleanup a dangling TLS pointer; non-leaders need the same handoff.
+    current = NULL;
+    if (self != leader)
         task_destroy(self);
-    }
     unlock(&pids_lock);
 
     pthread_exit(NULL);
@@ -255,10 +260,6 @@ noreturn void do_exit_group(int status) {
     { extern void dump_block_prof(void);
       static int bp_dumped = 0;
       if (!bp_dumped && current && current->pid == 1) { bp_dumped = 1; dump_block_prof(); } }
-#ifdef ISH_JIT
-    { static int jit_reported = 0;
-      if (!jit_reported && current && current->pid == 1) { jit_reported = 1; jit_report(); } }
-#endif
     // Leaked thread woke up after group already exited — bail silently.
     if (current->exiting) {
         current = NULL;
@@ -295,17 +296,8 @@ noreturn void do_exit_group(int status) {
 
         // Wait for threads to exit (they're DETACHED so we can't join)
         // Poll the thread count until only current thread remains
-        int max_wait_ms = 500 + thread_count * 10;  // Scale with thread count
-        if (max_wait_ms > 5000) max_wait_ms = 5000;  // Cap at 5s
-        // [T-ish-exit-valve-poll-floor] A thread waiting in poll_wait/epoll
-        // notices doing_group_exit at the latest on its next bounded host
-        // wakeup, which is up to 1 s away (fs/poll.c bounded_timeout) when the
-        // SIGUSR1 kick is missed. A budget under that orphans healthy threads:
-        // on an iPhone 11 stress run, 12418 of 12447 "stuck" threads the valve
-        // leaked went on to exit by themselves - each leak still costing a pid
-        // slot (a leaked task is never removed from the pid table) and racing
-        // the valve's fdtable_release (sys_epoll_ctl faults on freed members).
-        if (max_wait_ms < 1500) max_wait_ms = 1500;
+        int max_wait_ms = 5000 + thread_count * 10;  // Scale with thread count
+        if (max_wait_ms > 10000) max_wait_ms = 10000;  // Cap at 10s
         int wait_interval_ms = 10;  // Check every 10ms
         int waited_ms = 0;
         int last_remaining = -1;
@@ -458,11 +450,7 @@ noreturn void do_exit_group(int status) {
             struct timespec extra_delay = {0, 50 * 1000000L};  // 50ms for pthread cleanup
             nanosleep(&extra_delay, NULL);
 
-#if __APPLE__
-            // Force malloc zone cleanup to release thread-specific caches
-            // This helps prevent pollution between guest processes
-            malloc_zone_pressure_relief(NULL, 0);
-#endif
+            platform_release_thread_memory_pressure();
         }
 
         lock(&pids_lock);
@@ -524,6 +512,8 @@ static void halt_system(void) {
     dump_pc_hist();
     extern void dump_wx_stats(void);
     dump_wx_stats();
+
+    printk("GUEST_SHUTDOWN: exiting host process\n");
 
     // Force exit the entire host process. Orphaned guest threads
     // (stuck in JIT loops after do_exit_group force cleanup) keep

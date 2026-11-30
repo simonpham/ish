@@ -19,18 +19,11 @@
 #include "kernel/vdso.h"
 #include "kernel/mm.h"
 #include "kernel/native_offload.h"
-#include "tools/ptraceomatic-config.h"
 
 #define ARGV_MAX 32 * PAGE_SIZE
 
-// Use architecture-appropriate ELF structures
-#if defined(GUEST_ARM64)
 typedef struct elf_header64 exec_elf_header;
 typedef struct prg_header64 exec_prg_header;
-#else
-typedef struct elf_header exec_elf_header;
-typedef struct prg_header exec_prg_header;
-#endif
 
 struct exec_args {
     // number of arguments
@@ -97,6 +90,7 @@ static int load_entry(exec_prg_header ph, addr_t bias, struct fd *fd) {
 
     int flags = P_READ;
     if (ph.flags & PH_W) flags |= P_WRITE;
+    if (ph.flags & PH_X) flags |= P_EXEC;
 
     if ((err = fd->ops->mmap(fd, current->mem, PAGE(addr),
                     PAGE_ROUND_UP(filesize + PGOFFSET(addr)),
@@ -181,7 +175,11 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
             goto out_free_interp;
         }
 
-        interp_name = malloc(ph[i].filesize);
+        if (ph[i].filesize == 0 || ph[i].filesize > MAX_PATH) {
+            err = _ENAMETOOLONG;
+            goto out_free_interp;
+        }
+        interp_name = malloc(ph[i].filesize + 1);
         err = _ENOMEM;
         if (interp_name == NULL)
             goto out_free_ph;
@@ -190,8 +188,10 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         err = _EIO;
         if (fd->ops->lseek(fd, ph[i].offset, SEEK_SET) < 0)
             goto out_free_interp;
-        if (fd->ops->read(fd, interp_name, ph[i].filesize) != ph[i].filesize)
+        ssize_t interp_read = fd->ops->read(fd, interp_name, ph[i].filesize);
+        if (interp_read < 0 || (uint64_t) interp_read != ph[i].filesize)
             goto out_free_interp;
+        interp_name[ph[i].filesize] = '\0';
 
         // open interpreter and read headers
         interp_fd = generic_open(interp_name, O_RDONLY, 0);
@@ -233,24 +233,16 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     bool load_addr_set = false;
     addr_t bias = 0; // offset for loading shared libraries as executables
 
-    // map dat shit!
+    // Map loadable program segments.
     for (unsigned i = 0; i < header.phent_count; i++) {
         if (ph[i].type != PT_LOAD)
             continue;
 
         if (!load_addr_set && header.type == ELF_DYNAMIC) {
             // see giant comment in linux/fs/binfmt_elf.c, around line 950
-#ifdef GUEST_ARM64
             // ARM64: Always use dynamic placement to avoid conflicts with
-            // V8's CodeRange hint at 0x574c0000 (the x86 bias 0x56555000
-            // places large binaries like node right on top of it)
+            // V8's CodeRange hint at 0x574c0000.
             bias = find_hole_for_elf(&header, ph);
-#else
-            if (interp_name)
-                bias = 0x56555000; // I have no idea how this number was arrived at
-            else
-                bias = find_hole_for_elf(&header, ph);
-#endif
         }
 
         if ((err = load_entry(ph[i], bias, fd)) < 0)
@@ -276,7 +268,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 #endif
 
     if (interp_name) {
-        // map dat shit! interpreter edition
+        // Map the ELF interpreter segments.
         interp_base = find_hole_for_elf(&interp_header, interp_ph);
         for (int i = interp_header.phent_count - 1; i >= 0; i--) {
             if (interp_ph[i].type != PT_LOAD)
@@ -302,11 +294,8 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
         goto beyond_hope;
     mem_pt(current->mem, vdso_page)->data->name = "[vdso]";
     current->mm->vdso = vdso_page << PAGE_BITS;
-#if !defined(GUEST_ARM64)
-    addr_t vdso_entry = current->mm->vdso + ((exec_elf_header *) vdso_data)->entry_point;
-#endif
 
-    // map 3 empty "vvar" pages to satisfy ptraceomatic
+    // map empty vvar pages alongside the VDSO
     page_t vvar_page = pt_find_hole(current->mem, VVAR_PAGES);
     if (vvar_page == BAD_PAGE)
         goto beyond_hope;
@@ -316,27 +305,14 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 
     // STACK TIME!
 
-#ifdef GUEST_ARM64
     // ARM64: stack near top of 48-bit address space
-    if ((err = pt_map_nothing(current->mem, STACK_INIT_PAGE, 1, P_WRITE | P_GROWSDOWN)) < 0)
+    if ((err = pt_map_nothing(current->mem, STACK_INIT_PAGE, 1, P_READ | P_WRITE | P_GROWSDOWN)) < 0)
         goto beyond_hope;
     if ((err = pt_map_nothing(current->mem, STACK_TOP_PAGE, 1, P_READ)) < 0)
         goto beyond_hope;
     write_wrunlock(&current->mem->lock);
     addr_t sp = STACK_TOP_ADDR;
-#else
-    // allocate 1 page of stack at 0xffffd, and let it grow down
-    if ((err = pt_map_nothing(current->mem, 0xffffd, 1, P_WRITE | P_GROWSDOWN)) < 0)
-        goto beyond_hope;
-    // Map a read-only guard page above the stack (page 0xffffe).
-    if ((err = pt_map_nothing(current->mem, 0xffffe, 1, P_READ)) < 0)
-        goto beyond_hope;
-    // that was the last memory mapping
-    write_wrunlock(&current->mem->lock);
-    dword_t sp = 0xffffe000;
-#endif
-    // on 32-bit linux, there's 4 empty bytes at the very bottom of the stack.
-    // on 64-bit linux, there's 8. make ptraceomatic happy. (a major theme in this file)
+    // 64-bit Linux leaves 8 empty bytes at the bottom of the initial stack.
     sp -= sizeof(void *);
 
     err = _EFAULT;
@@ -356,11 +332,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     current->mm->argv_start = sp;
     sp = align_stack(sp);
 
-#if defined(GUEST_ARM64)
     addr_t platform_addr = sp = copy_string(sp, "aarch64");
-#else
-    addr_t platform_addr = sp = copy_string(sp, "i686");
-#endif
     if (sp == 0)
         goto out_free_interp;
     // 16 random bytes so no system call is needed to seed a userspace RNG
@@ -376,15 +348,10 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
 
     // declare elf aux now so we can know how big it is
     struct aux_ent aux[] = {
-#if !defined(GUEST_ARM64)
-        {AX_SYSINFO, vdso_entry},
-#endif
-        {AX_SYSINFO_EHDR, current->mm->vdso},
-#if defined(GUEST_ARM64)
-        {AX_HWCAP, 0x11f}, // FP|ASIMD|EVTSTRM|AES|PMULL|ATOMICS — AES+PMULL enables ring's gcm_ghash_clmul (64-bit CLMUL) path
-#else
-        {AX_HWCAP, 0x00000000}, // suck that
-#endif
+        // The internal VDSO supplies sigreturn trampolines, but it is not a
+        // complete aarch64 Linux VDSO for userspace dynamic loaders to parse.
+        {AX_SYSINFO_EHDR, 0},
+        {AX_HWCAP, 0x003}, // FP|ASIMD only. Keep optional crypto/LSE features hidden until helper coverage is clean.
         {AX_PAGESZ, PAGE_SIZE},
         {AX_CLKTCK, 0x64},
         {AX_PHDR, load_addr + header.prghead_off},
@@ -412,23 +379,13 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     addr_t p = sp;
 
     // argc
-#if defined(GUEST_ARM64)
     {uint64_t argc64 = argv.count; if (user_put(p, argc64)) return _EFAULT;}
-#else
-    if (user_put(p, argv.count))
-        return _EFAULT;
-#endif
     p += ELF_PTR_SIZE;
 
     // argv
     size_t argc = argv.count;
     while (argc-- > 0) {
-#if defined(GUEST_ARM64)
         {uint64_t ptr64 = argv_addr; if (user_put(p, ptr64)) return _EFAULT;}
-#else
-        if (user_put(p, argv_addr))
-            return _EFAULT;
-#endif
         argv_addr += user_strlen(argv_addr) + 1;
         p += ELF_PTR_SIZE;
     }
@@ -437,12 +394,7 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     // envp
     size_t envc = envp.count;
     while (envc-- > 0) {
-#if defined(GUEST_ARM64)
         {uint64_t ptr64 = envp_addr; if (user_put(p, ptr64)) return _EFAULT;}
-#else
-        if (user_put(p, envp_addr))
-            return _EFAULT;
-#endif
         envp_addr += user_strlen(envp_addr) + 1;
         p += ELF_PTR_SIZE;
     }
@@ -456,7 +408,6 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
     current->mm->auxv_end = p;
 
     current->mm->stack_start = sp;
-#if defined(GUEST_ARM64)
     current->cpu.sp = sp;
     current->cpu.pc = entry;
     // Zero all general-purpose registers
@@ -489,25 +440,6 @@ static int elf_exec(struct fd *fd, const char *file, struct exec_args argv, stru
             (void)map_err; // guard pages are best-effort
         }
     }
-#else
-    current->cpu.esp = sp;
-    current->cpu.eip = entry;
-    current->cpu.fcw = 0x37f;
-
-    // This code was written when I discovered that the glibc entry point
-    // interprets edx as the address of a function to call on exit, as
-    // specified in the ABI. This register is normally set by the dynamic
-    // linker, so everything works fine until you run a static executable.
-    current->cpu.eax = 0;
-    current->cpu.ebx = 0;
-    current->cpu.ecx = 0;
-    current->cpu.edx = 0;
-    current->cpu.esi = 0;
-    current->cpu.edi = 0;
-    current->cpu.ebp = 0;
-    collapse_flags(&current->cpu);
-    current->cpu.eflags = 0;
-#endif
 
     err = 0;
 out_free_interp:
@@ -619,10 +551,11 @@ static int shebang_exec(struct fd *fd, const char *file, struct exec_args argv, 
     }
 
     char *argument = p;
-    // strip trailing whitespace
-    p = strchr(p, '\0') - 1;
-    while (*p == ' ')
-        *p-- = '\0';
+    // Strip trailing spaces from the optional interpreter argument without
+    // walking back into the interpreter string when no argument is present.
+    char *end = argument + strlen(argument);
+    while (end > argument && end[-1] == ' ')
+        *--end = '\0';
     if (*argument == '\0')
         argument = NULL;
 
@@ -729,9 +662,14 @@ int __do_execve(const char *file, struct exec_args argv, struct exec_args envp) 
         if (action->handler != SIG_IGN_)
             action->handler = SIG_DFL_;
     }
-    current->sighand->altstack = 0;
+    current->altstack = 0;
+    current->altstack_size = 0;
     unlock(&current->sighand->lock);
 
+    current->rseq_addr = 0;
+    current->rseq_len = 0;
+    current->rseq_sig = 0;
+    current->rseq_registered = false;
     current->did_exec = true;
     current->undumpable = false;
     vfork_notify(current);
@@ -764,16 +702,10 @@ static ssize_t user_read_string_array(addr_t addr, char *buf, size_t max) {
     size_t i = 0;
     size_t p = 0;
     for (;;) {
-#if defined(GUEST_ARM64)
         uint64_t str_addr64;
         if (user_get(addr + i * ELF_PTR_SIZE, str_addr64))
             return _EFAULT;
         addr_t str_addr = (addr_t) str_addr64;
-#else
-        addr_t str_addr;
-        if (user_get(addr + i * sizeof(addr_t), str_addr))
-            return _EFAULT;
-#endif
         if (str_addr == 0)
             break;
         size_t str_p = 0;
@@ -802,11 +734,16 @@ static ssize_t user_read_string_array(addr_t addr, char *buf, size_t max) {
 // file must not block the offload). Reads two bytes; only reached for the
 // handful of generic offload names, never on an ordinary exec.
 static bool guest_file_is_shebang_script(const char *path) {
-    struct fd *fd = generic_open(path, O_RDONLY_, 0);
+    // Nonblocking and regular files only, so a FIFO at the path cannot stall
+    // the exec (ios-linuxkit's adaptation of the same check).
+    struct fd *fd = generic_open(path, O_RDONLY_ | O_NONBLOCK_, 0);
     if (IS_ERR(fd))
         return false;
     char magic[2];
-    ssize_t n = fd->ops->read ? fd->ops->read(fd, magic, sizeof(magic)) : -1;
+    struct statbuf stat;
+    ssize_t n = -1;
+    if (fd->mount->fs->fstat(fd, &stat) == 0 && S_ISREG(stat.mode) && fd->ops->read)
+        n = fd->ops->read(fd, magic, sizeof(magic));
     fd_close(fd);
     return n == 2 && magic[0] == '#' && magic[1] == '!';
 }
@@ -875,7 +812,6 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
                filename, argbuf);
     }
 
-#if defined(GUEST_ARM64)
     // Force-inject environment variables into every execve'd process.
     // mode=0: inject only if not present, mode=1: replace existing value
     static const struct { const char *kv; size_t prefix_len; int mode; } inject_envs[] = {
@@ -898,6 +834,18 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
         // to 1 saves ~1s on `node -e 0`. Apps that genuinely need more
         // worker threads can override via the user environment (mode=0).
         { "UV_THREADPOOL_SIZE=1", 19, 0 },
+        // JavaScriptCore's concurrent/parallel GC uses timer-driven background
+        // work plus signal-suspend handshakes for marker threads. iSH delivers
+        // guest signals at syscall/gadget boundaries, so marker suspension can
+        // spin forever when a target thread is parked in futex/syscall context;
+        // timer-driven Bun event-loop callbacks can also stall behind concurrent
+        // GC. Keep GC enabled, but make it serial/non-concurrent in the guest.
+        { "JSC_numberOfGCMarkers=1", 22, 0 },  // Avoid multi-marker GC suspend hangs
+        { "JSC_useConcurrentGC=0", 19, 0 },     // Keep Bun timers/server progress reliable
+        // New Bun releases disable JSC_* environment options and instead
+        // apply BUN_JSC_* during engine initialisation. Keep both versions safe.
+        { "BUN_JSC_numberOfGCMarkers=1", 26, 0 },
+        { "BUN_JSC_useConcurrentGC=0", 23, 0 },
     };
     for (size_t vi = 0; vi < sizeof(inject_envs)/sizeof(inject_envs[0]); vi++) {
         char *e = envp;
@@ -942,6 +890,16 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
         const char *base = strrchr(filename, '/');
         base = base ? base + 1 : filename;
         if (strcmp(base, "node") == 0) {
+            bool skip_node_arg_injection = false;
+            for (char *e = envp; *e != '\0'; e += strlen(e) + 1) {
+                if (strcmp(e, "ISH_NODE_NO_ARG_INJECTION=1") == 0) {
+                    skip_node_arg_injection = true;
+                    break;
+                }
+            }
+            if (skip_node_arg_injection)
+                goto node_arg_injection_done;
+
             // Fallback (jitless) mode, see the mode choice below.
             static const char *inject_args_jitless[] = {
                 "--jitless",
@@ -1055,6 +1013,7 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
                     argc++;
                 }
             }
+node_arg_injection_done: ;
         }
 
         // Inject LD_PRELOAD for zero_malloc.so to zero large malloc/free.
@@ -1062,29 +1021,32 @@ dword_t sys_execve(addr_t filename_addr, addr_t argv_addr, addr_t envp_addr) {
         // stale pointer dereferences. This library zeros blocks >= 4096 bytes
         // on both malloc and free (Zone segments are >= 8KB).
         if (strcmp(base, "node") == 0) {
-            static const char *ld_preload = "LD_PRELOAD=/lib/zero_free.so";
-            size_t env_len = strlen(ld_preload) + 1;
+            struct fd *zero_free_fd = generic_open("/lib/zero_free.so", O_RDONLY_, 0);
+            if (!IS_ERR(zero_free_fd)) {
+                fd_close(zero_free_fd);
+                static const char *ld_preload = "LD_PRELOAD=/lib/zero_free.so";
+                size_t env_len = strlen(ld_preload) + 1;
 
-            // Check if LD_PRELOAD is already set
-            bool found = false;
-            char *q = envp;
-            while (*q != '\0') {
-                if (strncmp(q, "LD_PRELOAD=", 11) == 0) { found = true; break; }
-                q += strlen(q) + 1;
-            }
-            if (!found) {
-                char *p = envp;
-                while (*p != '\0')
-                    p += strlen(p) + 1;
-                size_t total_used = (p - envp) + 1;
-                if (total_used + env_len + 1 <= ARGV_MAX) {
-                    memcpy(p, ld_preload, env_len);
-                    p[env_len] = '\0';
+                // Check if LD_PRELOAD is already set
+                bool found = false;
+                char *q = envp;
+                while (*q != '\0') {
+                    if (strncmp(q, "LD_PRELOAD=", 11) == 0) { found = true; break; }
+                    q += strlen(q) + 1;
+                }
+                if (!found) {
+                    char *p = envp;
+                    while (*p != '\0')
+                        p += strlen(p) + 1;
+                    size_t total_used = (p - envp) + 1;
+                    if (total_used + env_len + 1 <= ARGV_MAX) {
+                        memcpy(p, ld_preload, env_len);
+                        p[env_len] = '\0';
+                    }
                 }
             }
         }
     }
-#endif
 
     // Native offload: check if this binary should run natively on the host.
     // [T-ish-offload-path-scope] OpenMinis#288: path policy + env escape hatch

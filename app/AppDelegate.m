@@ -8,6 +8,9 @@
 #include <resolv.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#if !ISH_LINUX
+#include <mach/mach.h>
+#endif
 #import <SystemConfiguration/SystemConfiguration.h>
 #import "AboutViewController.h"
 #import "AppDelegate.h"
@@ -25,16 +28,17 @@
 #import "UIApplication+OpenURL.h"
 #include "kernel/init.h"
 #include "kernel/calls.h"
-#include "kernel/mm.h"     // [T-ish-footprint-brake] memory governor feed
-#import <mach/mach.h>       // task_info / TASK_VM_INFO (phys_footprint)
-#import <os/proc.h>         // os_proc_available_memory
 #include "fs/dyndev.h"
 #include "fs/devices.h"
 #include "fs/path.h"
-#if defined(GUEST_ARM64) && defined(DEBUG)
+#if !ISH_LINUX && defined(GUEST_ARM64)
 #include "DebugServer.h"
 #endif
 #include "kernel/native_offload.h"
+#ifdef ISH_AOT_BOOTSTRAP
+#include "asbestos/guest-arm64/jit.h"
+#include "platform/native_fault.h"
+#endif
 #ifdef ISH_FFMPEG_TEST
 extern void native_builtins_init(void);
 #endif
@@ -47,10 +51,21 @@ extern void native_builtins_init(void);
 
 @property BOOL exiting;
 @property SCNetworkReachabilityRef reachability;
+#if !ISH_LINUX
+@property (strong) dispatch_source_t memoryDiagnostics;
+#endif
 
 @end
 
 #if !ISH_LINUX
+static void logHostMemory(NSString *reason) {
+    task_vm_info_data_t info = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        NSLog(@"HOST_MEMORY: %@ footprint=%llu resident=%llu", reason,
+              (unsigned long long)info.phys_footprint, (unsigned long long)info.resident_size);
+}
+
 static void ios_handle_exit(struct task *task, int code) {
     // we are interested in init and in children of init
     // this is called with pids_lock as an implementation side effect, please do not cite as an example of good API design
@@ -58,6 +73,7 @@ static void ios_handle_exit(struct task *task, int code) {
         return;
     // pid should be saved now since task would be freed
     pid_t pid = task->pid;
+    NSLog(@"guest process pid %d exited with code %d", pid, code);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:ProcessExitedNotification
                                                             object:nil
@@ -77,98 +93,51 @@ void ReportPanic(const char *message) {
 #endif
 
 static int bootError;
-static NSString *const kSkipStartupMessage = @"Skip Startup Message";
-
-// [T-ish-footprint-brake] Feed the kernel's memory governor the two numbers
-// jetsam actually operates on: the app's physical footprint and its remaining
-// allowance. `limit = phys_footprint + os_proc_available_memory()` is the live
-// per-app jetsam line, so there is no hardcoded per-device table and no
-// boot-time snapshot that goes stale.
-//
-// Without this feed ish_footprint_mode() stays false and admission falls back
-// to the fixed ANON_MMAP_LIMIT_PAGES ledger, which is not device-derived --
-// V8's ~5x128MB startup cage commit then hits that ceiling regardless of how
-// much memory the device actually has. The kernel side owns the state machine
-// (BRAKE below 10% headroom, release above 15%, critical pressure forces it,
-// and a feed older than 2s fails closed); this just reports the truth.
-static void ish_memory_governor_tick(bool pressureCritical) {
-    task_vm_info_data_t info;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    uint64_t footprint = 0;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
-        footprint = info.phys_footprint;
-    uint64_t avail = (uint64_t) os_proc_available_memory();
-    if (footprint == 0 || avail == 0)
-        return; // couldn't measure -- the kernel's staleness rule handles a dead feed
-    ish_set_memory_status(footprint + avail, avail, pressureCritical);
-}
-
-static void ish_memory_governor_start(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-        // 250ms cadence: guest dirtying is bounded by emulation speed, so the
-        // per-tick overshoot stays small against a 10%-of-limit brake margin.
-        static dispatch_source_t timer;
-        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW,
-                                  250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(timer, ^{ ish_memory_governor_tick(false); });
-        dispatch_resume(timer);
-        // OS pressure events arrive faster than any poll -- treat CRITICAL as
-        // an immediate brake regardless of our own arithmetic.
-        static dispatch_source_t pressure;
-        pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-                                          DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-                                          q);
-        dispatch_source_set_event_handler(pressure, ^{
-            bool critical = (dispatch_source_get_data(pressure) & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0;
-            ish_memory_governor_tick(critical);
-        });
-        dispatch_resume(pressure);
-    });
-    // Synchronous first feed so footprint mode is active before the first
-    // guest process ever runs.
-    ish_memory_governor_tick(false);
-}
-
-// [T-ish-anon-cap-page-units] Install the legacy ledger cap from the device's
-// real allowance. This stays as the fallback regime for the case where the
-// governor can never measure (footprint mode never activates); once the first
-// governor feed lands this stops being the admission control and only keeps
-// counting for meminfo/diagnostics.
-//
-// Divide by the HOST page size, not the guest 4KB one: the counter is in guest
-// pages but each committed guest page occupies a whole host page, so
-// converting a host-byte budget with 4096 authorises 4x what was intended.
-static void ish_install_anon_cap(void) {
-    size_t avail = os_proc_available_memory();
-    size_t hostPage = (size_t) getpagesize();
-    if (avail == 0 || hostPage == 0) {
-        NSLog(@"iSH: os_proc_available_memory unavailable -- keeping default anon cap");
-        return;
-    }
-    static const double kGuestMemoryShare = 0.8;
-    long pages = (long)((double) avail * kGuestMemoryShare / (double) hostPage);
-    ish_set_anon_page_limit(pages);
-    extern _Atomic long anon_page_limit;
-    long effective = atomic_load(&anon_page_limit);
-    double capMB = (double) effective * (double) hostPage / (1024 * 1024);
-    NSLog(@"iSH: guest anon cap = %.0f MB host (%ld guest pages, host page %zuKB, "
-          @"share %.0f%%, available %.0f MB)",
-          capMB, effective, hostPage / 1024, kGuestMemoryShare * 100.0,
-          (double) avail / (1024 * 1024));
-}
 
 @implementation AppDelegate
 
 - (int)boot {
 #if !ISH_LINUX
-    // Install the device-derived ledger cap, then start the live governor.
-    // Both must happen before the first guest process runs.
-    ish_install_anon_cap();
-    ish_memory_governor_start();
-
+#ifdef ISH_AOT_BOOTSTRAP
+#if !defined(ISH_JIT) || !defined(ISH_JIT_NO_EMIT)
+#error AOT bootstrap requires matching native/no-emitter definitions
+#endif
+    if (jit_aot_prepare_layout() != 0 || ish_app_native_fault_install() != 0)
+        return _EINVAL;
+    NSURL *identityURL = [NSBundle.mainBundle URLForResource:@"aot-build" withExtension:@"json"];
+    NSData *identityData = identityURL ? [NSData dataWithContentsOfURL:identityURL] : nil;
+    NSDictionary *identity = identityData ? [NSJSONSerialization JSONObjectWithData:identityData options:0 error:nil] : nil;
+    if (!identity || [identity[@"executionEnabled"] boolValue] != (ISH_AOT_IMAGE_EXECUTION != 0))
+        return _EINVAL;
+    NSLog(@"AOT_BUILD: version=%@ build=%@ revision=%@ images=%@ enabled=%d",
+          [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
+          [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
+          identity[@"sourceRevision"], identity[@"imageManifestSha256"], ISH_AOT_IMAGE_EXECUTION);
+    if (setenv("ISH_JIT", ISH_AOT_IMAGE_EXECUTION ? "1" : "0", 1) != 0 ||
+            setenv("ISH_AOT_FAMILY", "0", 1) != 0)
+        return _ENOMEM;
+#if ISH_AOT_IMAGE_EXECUTION
+    NSArray *modules = identity[@"modules"];
+    if ((modules.count != 3 && modules.count != 9 && modules.count != 10) || jit_aot_start((unsigned)modules.count) != 0)
+        return _EINVAL;
+    struct jit_layout expected;
+    jit_layout_read(&expected);
+    NSDictionary *contract = identity[@"contract"];
+    if ([contract[@"abi"] unsignedIntValue] != expected.abi ||
+            [contract[@"prologue_words"] unsignedIntValue] != expected.prologue_words ||
+            [contract[@"entry_off"] unsignedIntValue] != expected.entry_off ||
+            [contract[@"n_pinned"] unsignedIntValue] != expected.n_pinned)
+        return _EINVAL;
+#endif
+    char layout[2048];
+    jit_layout_describe(layout, sizeof(layout));
+    NSData *layoutData = [[NSString stringWithUTF8String:layout] dataUsingEncoding:NSUTF8StringEncoding];
+    NSURL *documents = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSError *layoutError = nil;
+    if (![layoutData writeToURL:[documents URLByAppendingPathComponent:@"aot-layout.json"] options:NSDataWritingAtomic error:&layoutError])
+        NSLog(@"AOT layout evidence write failed: %@", layoutError);
+    NSLog(@"AOT target layout: %s", layout);
+#endif
     NSURL *root = [Roots.instance rootUrl:Roots.instance.defaultRoot];
 
     int err = mount_root(&fakefs, [root URLByAppendingPathComponent:@"data"].fileSystemRepresentation);
@@ -212,6 +181,7 @@ static void ish_install_anon_cap(void) {
     generic_mknodat(AT_PWD, "/dev/urandom", S_IFCHR|0666, dev_make(MEM_MAJOR, DEV_URANDOM_MINOR));
     
     generic_mkdirat(AT_PWD, "/dev/pts", 0755);
+    generic_mkdirat(AT_PWD, "/mnt", 0755);
     
     // Permissions on / have been broken for a while, let's fix them
     generic_setattrat(AT_PWD, "/", (struct attr) {.type = attr_mode, .mode = 0755}, false);
@@ -248,12 +218,17 @@ static void ish_install_anon_cap(void) {
     if (err < 0)
         return err;
 
-#if defined(GUEST_ARM64) && defined(DEBUG)
+#if defined(GUEST_ARM64)
     debug_server_start(1234);
 #endif
 
     NSArray<NSString *> *command;
     command = UserPreferences.shared.bootCommand;
+    if (command.count == 0) {
+        NSLog(@"boot command is empty");
+        return _EINVAL;
+    }
+    NSLog(@"booting guest init with command: %@", [command componentsJoinedByString:@" "]);
     char argv[4096];
     [Terminal convertCommand:command toArgs:argv limitSize:sizeof(argv)];
     const char *envp =
@@ -267,7 +242,12 @@ static void ish_install_anon_cap(void) {
     err = do_execve(command[0].UTF8String, command.count, argv, envp);
     if (err < 0)
         return err;
-    task_start(current);
+    err = task_start(current);
+    if (err < 0) {
+        task_discard_unstarted(current);
+        current = NULL;
+        return err;
+    }
 
 #else
     // On first launch, this will trigger the import of the default root. Make sure to do this before entering the kernel, because it needs to run something on the main thread, and that would deadlock.
@@ -297,11 +277,12 @@ void SyncHostname(void) {
 - (void)configureDns {
 #if !ISH_LINUX
     struct __res_state res;
-    if (EXIT_SUCCESS != res_ninit(&res)) {
-        exit(2);
+    BOOL resolverInitialized = EXIT_SUCCESS == res_ninit(&res);
+    if (!resolverInitialized) {
+        NSLog(@"[DNS] res_ninit failed, falling back to public resolver");
     }
     NSMutableString *resolvConf = [NSMutableString new];
-    if (res.dnsrch[0] != NULL) {
+    if (resolverInitialized && res.dnsrch[0] != NULL) {
         [resolvConf appendString:@"search"];
         for (int i = 0; res.dnsrch[i] != NULL; i++) {
             [resolvConf appendFormat:@" %s", res.dnsrch[i]];
@@ -309,16 +290,27 @@ void SyncHostname(void) {
         [resolvConf appendString:@"\n"];
     }
     union res_sockaddr_union servers[NI_MAXSERV];
-    int serversFound = res_getservers(&res, servers, NI_MAXSERV);
+    int serversFound = resolverInitialized && res.nscount > 0 ? res_getservers(&res, servers, NI_MAXSERV) : 0;
     char address[NI_MAXHOST];
+    int nameserversWritten = 0;
     for (int i = 0; i < serversFound; i ++) {
         union res_sockaddr_union s = servers[i];
         if (s.sin.sin_len == 0)
             continue;
-        getnameinfo((struct sockaddr *) &s.sin, s.sin.sin_len,
-                    address, sizeof(address),
-                    NULL, 0, NI_NUMERICHOST);
+        int err = getnameinfo((struct sockaddr *) &s.sin, s.sin.sin_len,
+                              address, sizeof(address),
+                              NULL, 0, NI_NUMERICHOST);
+        if (err != 0 || address[0] == '\0')
+            continue;
         [resolvConf appendFormat:@"nameserver %s\n", address];
+        nameserversWritten++;
+    }
+    if (resolverInitialized)
+        res_nclose(&res);
+
+    if (nameserversWritten == 0) {
+        NSLog(@"[DNS] no system nameservers found, falling back to 1.1.1.1");
+        [resolvConf appendString:@"nameserver 1.1.1.1\n"];
     }
     
     current = pid_get_task(1);
@@ -332,26 +324,6 @@ void SyncHostname(void) {
 
 + (int)bootError {
     return bootError;
-}
-
-+ (void)maybePresentStartupMessageOnViewController:(UIViewController *)vc {
-    if ([NSUserDefaults.standardUserDefaults integerForKey:kSkipStartupMessage] >= 1)
-        return;
-    if (!FsIsManaged()) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Install iSH’s built-in APK?"
-                                                                       message:@"iSH now includes the APK package manager, but it must be manually activated."
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Show me how"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction * _Nonnull action) {
-            [UIApplication openURL:@"https://go.ish.app/get-apk"];
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Don't show again"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:nil]];
-        [vc presentViewController:alert animated:YES completion:nil];
-    }
-    [NSUserDefaults.standardUserDefaults setInteger:1 forKey:kSkipStartupMessage];
 }
 
 - (BOOL)application:(UIApplication *)application willFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey,id> *)launchOptions {
@@ -389,11 +361,30 @@ void NetworkReachabilityCallback(SCNetworkReachabilityRef target, SCNetworkReach
         [UIView setAnimationsEnabled:NO];
 
 #if !ISH_LINUX
-    NSString *ishVersion = [NSString stringWithFormat:@"iSH %@ (%@)",
+    if (strcmp(getenv("ISH_MEMORY_DIAGNOSTICS") ?: "", "1") == 0) {
+        self.memoryDiagnostics = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(self.memoryDiagnostics, DISPATCH_TIME_NOW,
+                2 * NSEC_PER_SEC, NSEC_PER_SEC / 4);
+        dispatch_source_set_event_handler(self.memoryDiagnostics, ^{
+            logHostMemory(@"sample");
+        });
+        dispatch_resume(self.memoryDiagnostics);
+    }
+    NSString *ishVersion = [NSString stringWithFormat:@"ios-linuxkit %@ (%@)",
                          [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
                          [NSBundle.mainBundle objectForInfoDictionaryKey:(NSString *) kCFBundleVersionKey]];
     extern const char *proc_ish_version;
     proc_ish_version = strdup(ishVersion.UTF8String);
+#ifdef ISH_AOT_BOOTSTRAP
+    NSDictionary *identity = [NSJSONSerialization JSONObjectWithData:
+        [NSData dataWithContentsOfURL:[NSBundle.mainBundle URLForResource:@"aot-build" withExtension:@"json"]]
+        options:0 error:nil];
+    NSString *aotVersion = [ishVersion stringByAppendingFormat:@" AOT=%d images=%@ revision=%@",
+        ISH_AOT_IMAGE_EXECUTION, identity[@"imageManifestSha256"], identity[@"sourceRevision"]];
+    free((void *)proc_ish_version);
+    proc_ish_version = strdup(aotVersion.UTF8String);
+#endif
     // this defaults key is set when taking app store screenshots
     extern const char *uname_hostname_override;
     NSString *hostnameOverride = UserPreferences.shared._hostnameOverride;
@@ -448,6 +439,10 @@ void NetworkReachabilityCallback(SCNetworkReachabilityRef target, SCNetworkReach
 }
 
 - (void)dealloc {
+#if !ISH_LINUX
+    if (self.memoryDiagnostics)
+        dispatch_source_cancel(self.memoryDiagnostics);
+#endif
     if (self.reachability != NULL) {
         SCNetworkReachabilityUnscheduleFromRunLoop(self.reachability, CFRunLoopGetMain(), kCFRunLoopCommonModes);
         CFRelease(self.reachability);
@@ -455,14 +450,23 @@ void NetworkReachabilityCallback(SCNetworkReachabilityRef target, SCNetworkReach
 }
 
 - (void)exitApp {
+    NSLog(@"APP_SHUTDOWN: user-requested exit");
     self.exiting = YES;
     id app = [UIApplication sharedApplication];
     [app suspend];
 }
 
 - (void)applicationDidEnterBackground:(UIApplication *)application {
-    if (self.exiting)
+    if (self.exiting) {
+        NSLog(@"APP_SHUTDOWN: exiting after background transition");
         exit(0);
+    }
+}
+
+- (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
+#if !ISH_LINUX
+    logHostMemory(@"memory warning");
+#endif
 }
 
 @end

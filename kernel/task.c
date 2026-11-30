@@ -7,7 +7,10 @@
 #include "kernel/calls.h"
 #include "kernel/task.h"
 #include "kernel/memory.h"
+#include "kernel/native_offload.h"
 #include "emu/tlb.h"
+#include "platform/platform.h"
+#include "fs/fd.h"
 
 __thread struct task *current;
 
@@ -74,12 +77,18 @@ struct task *task_create_(struct task *parent) {
     pid->task = task;
     // Copied from the parent above; a new task has not begun exiting.
     atomic_store(&task->exit_started, false);
+    // Offload state belongs to one execution, never a copied/forked child.
+    task->native_pid = 0;
+    task->is_native_proxy = false;
+    task->native_cancel = NULL;
 
 #ifdef GUEST_ARM64
     // Invalidate exclusive monitor after copying parent state.
-    // Child must not inherit parent's LDXR reservation, as any context
-    // switch or interrupt (including fork/clone) invalidates exclusive state.
+    // Child must not inherit parent's reservation, as any context switch or
+    // interrupt (including fork/clone) invalidates exclusive state.
     task->cpu.excl_addr = UINT64_MAX;
+    task->cpu.excl_pair_addr = UINT64_MAX;
+    task->cpu.excl_pair_size = 0;
 #endif
 
     // The poke flag must not be inherited: poked_ptr would alias the parent's
@@ -107,6 +116,10 @@ struct task *task_create_(struct task *parent) {
     list_init(&task->queue);
     task->clear_tid = 0;
     task->robust_list = 0;
+    task->rseq_addr = 0;
+    task->rseq_len = 0;
+    task->rseq_sig = 0;
+    task->rseq_registered = false;
     task->futex_pipe[0] = -1;
     task->futex_pipe[1] = -1;
     task->did_exec = false;
@@ -197,6 +210,7 @@ static void task_run_tlb_cleanup(void *arg) {
 }
 
 void task_run_current() {
+    native_offload_freeze_registry();
     struct cpu_state *cpu = &current->cpu;
     struct tlb *tlb = calloc(1, sizeof(struct tlb));
     if (!tlb) die("could not allocate TLB");
@@ -225,16 +239,17 @@ void task_run_current() {
         if (self->mem == NULL) {
             pthread_exit(NULL);
         }
-        read_wrlock(&self->mem->lock);
+        struct mem *mem = self->mem;
+        read_wrlock(&mem->lock);
 #ifdef GUEST_ARM64
-        tlb_attach(tlb, &self->mem->mmu);
+        tlb_attach(tlb, &mem->mmu);
 #endif
-        tlb_refresh(tlb, &self->mem->mmu);
+        tlb_refresh(tlb, &mem->mmu);
         int interrupt = cpu_run_to_interrupt(cpu, tlb);
 #ifdef GUEST_ARM64
         tlb_detach(tlb);
 #endif
-        read_wrunlock(&self->mem->lock);
+        read_wrunlock(&mem->lock);
         handle_interrupt(interrupt);
     }
 
@@ -256,12 +271,53 @@ __attribute__((constructor)) static void create_attr() {
     pthread_attr_setdetachstate(&task_thread_attr, PTHREAD_CREATE_DETACHED);
 }
 
+// Dispose of a fully initialised task for which task_start failed. Unlike
+// task_destroy (the final PID/struct teardown), this drops all owned resources.
+// The task has never run, so there are no children or per-thread futex pipes.
+void task_discard_unstarted(struct task *task) {
+    lock(&pids_lock);
+    lock(&task->general_lock);
+    struct mm *mm = task->mm;
+    struct fdtable *files = task->files;
+    struct fs_info *fs = task->fs;
+    task->mm = NULL;
+    task->mem = NULL;
+    task->files = NULL;
+    task->fs = NULL;
+    unlock(&task->general_lock);
+    unlock(&pids_lock);
+    // Resource destructors may take other locks and need a live current/group.
+    mm_release(mm);
+    fdtable_release(files);
+    fs_info_release(fs);
+    lock(&pids_lock);
+    sighand_release(task->sighand);
+    struct sigqueue *entry, *tmp;
+    list_for_each_entry_safe(&task->queue, entry, tmp, queue) {
+        list_remove(&entry->queue);
+        free(entry);
+    }
+    struct tgroup *group = task->group;
+    list_remove(&task->group_links);
+    if (list_empty(&group->threads)) {
+        task_leave_session(task);
+        list_remove(&group->pgroup);
+        cond_destroy(&group->child_exit);
+        cond_destroy(&group->stopped_cond);
+        pthread_mutex_destroy(&group->lock.m);
+        free(group);
+    }
+    cond_destroy(&task->pause);
+    cond_destroy(&task->ptrace.cond);
+    pthread_mutex_destroy(&task->ptrace.lock.m);
+    pthread_mutex_destroy(&task->waiting_cond_lock.m);
+    pthread_mutex_destroy(&task->general_lock.m);
+    task_destroy(task);
+    unlock(&pids_lock);
+}
+
 int task_start(struct task *task) {
-    // pthread_create returns an errno directly and never -1, so the old
-    // "< 0" test never fired and a failure fell through to a task whose
-    // thread was never started. Under thread-stack exhaustion (EAGAIN) that
-    // has to become a guest-visible clone() failure, not a dead task or a
-    // die(). [T-ish-jit-oom-abort]
+    native_offload_freeze_registry();
     int err = pthread_create(&task->thread, &task_thread_attr, task_thread, task);
     if (err != 0)
         return err == EAGAIN ? _EAGAIN : _ENOMEM;
@@ -280,10 +336,6 @@ void update_thread_name() {
     size_t pid_width = strlen(name);
     size_t name_width = snprintf(name, sizeof(name), "%s", current->comm);
     sprintf(name + (name_width < sizeof(name) - 1 - pid_width ? name_width : sizeof(name) - 1 - pid_width), "-%d", current->pid);
-#if __APPLE__
-    pthread_setname_np(name);
-#else
-    pthread_setname_np(pthread_self(), name);
-#endif
+    platform_set_thread_name(name);
 }
 

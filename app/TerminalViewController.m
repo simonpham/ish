@@ -12,7 +12,6 @@
 #import "ArrowBarButton.h"
 #import "UserPreferences.h"
 #import "AboutViewController.h"
-#import "CurrentRoot.h"
 #import "NSObject+SaneKVO.h"
 #import "LinuxInterop.h"
 #include "kernel/init.h"
@@ -40,7 +39,6 @@
 @property (weak, nonatomic) IBOutlet NSLayoutConstraint *barTrailing;
 @property (weak, nonatomic) IBOutlet NSLayoutConstraint *barButtonWidth;
 @property (weak, nonatomic) IBOutlet NSLayoutConstraint *barHeight;
-@property (weak, nonatomic) IBOutlet UIView *settingsBadge;
 
 @property (weak, nonatomic) IBOutlet UIButton *infoButton;
 @property (weak, nonatomic) IBOutlet UIButton *pasteButton;
@@ -58,6 +56,11 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+
+    if (@available(iOS 15.0, *)) {
+        self.bottomConstraint.active = NO;
+        [self.termView.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor].active = YES;
+    }
 
 #if !ISH_LINUX
     int bootError = [AppDelegate bootError];
@@ -83,12 +86,6 @@
                selector:@selector(keyboardDidSomething:)
                    name:UIKeyboardDidChangeFrameNotification
                  object:nil];
-    [center addObserver:self
-               selector:@selector(_updateBadge)
-                   name:FsUpdatedNotification
-                 object:nil];
-
-
     [self _updateStyleFromPreferences:NO];
     
     if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
@@ -126,7 +123,6 @@
             [self _updateStyleFromPreferences:YES];
         });
     }];
-    [self _updateBadge];
 }
 
 - (void)awakeFromNib {
@@ -145,13 +141,13 @@
 }
 
 - (void)viewDidAppear:(BOOL)animated {
-    [AppDelegate maybePresentStartupMessageOnViewController:self];
     [super viewDidAppear:animated];
 }
 
 - (void)startNewSession {
     int err = [self startSession];
     if (err < 0) {
+        NSLog(@"could not start session: %d", err);
         [self showMessage:@"could not start session"
                  subtitle:[NSString stringWithFormat:@"error code %d", err]];
     }
@@ -169,6 +165,11 @@
 
 - (int)startSession {
     NSArray<NSString *> *command = UserPreferences.shared.launchCommand;
+    if (command.count == 0) {
+        NSLog(@"terminal session launch command is empty");
+        return _EINVAL;
+    }
+    NSLog(@"starting terminal session with command: %@", [command componentsJoinedByString:@" "]);
 
 #if !ISH_LINUX
     int err = become_new_init_child();
@@ -190,12 +191,23 @@
 
     char argv[4096];
     [Terminal convertCommand:command toArgs:argv limitSize:sizeof(argv)];
-    const char *envp = "TERM=xterm-256color\0";
+    const char *envp = "TERM=xterm-256color\0"
+#if defined(GUEST_ARM64)
+        "PYTHONMALLOC=malloc\0"
+#endif
+        ;
     err = do_execve(command[0].UTF8String, command.count, argv, envp);
     if (err < 0)
         return err;
     self.sessionPid = current->pid;
-    task_start(current);
+    NSLog(@"started terminal session pid %d on %@", self.sessionPid, stdioFile);
+    err = task_start(current);
+    if (err < 0) {
+        task_discard_unstarted(current);
+        current = NULL;
+        self.sessionPid = 0;
+        return err;
+    }
 #else
     const char *argv_arr[command.count + 1];
     for (NSUInteger i = 0; i < command.count; i++)
@@ -224,6 +236,7 @@
         return err;
     self.sessionTerminal = terminal;
     self.sessionPid = sessionPid;
+    NSLog(@"started terminal session pid %d", self.sessionPid);
 #endif
     return 0;
 }
@@ -234,19 +247,10 @@
     if (pid != self.sessionPid)
         return;
 
+    int code = [notif.userInfo[@"code"] intValue];
+    NSLog(@"terminal session pid %d exited with code %d", pid, code);
     [self.sessionTerminal destroy];
-    // On iOS 13, there are multiple windows, so just close this one.
-    if (@available(iOS 13, *)) {
-        // On iPhone, destroying scenes will fail, but the error doesn't actually go to the error handler, which is really stupid. Apple doesn't fix bugs, so I'm forced to just add a check here.
-        if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad && self.sceneSession != nil) {
-            [UIApplication.sharedApplication requestSceneSessionDestruction:self.sceneSession options:nil errorHandler:^(NSError *error) {
-                NSLog(@"scene destruction error %@", error);
-                self.sceneSession = nil;
-                [self processExited:notif];
-            }];
-            return;
-        }
-    }
+    self.sessionTerminal = nil;
     current = NULL; // it's been freed
     [self startNewSession];
 }
@@ -311,10 +315,6 @@
     [self _updateStyleFromPreferences:YES];
 }
 
-- (void)_updateBadge {
-    self.settingsBadge.hidden = !FsNeedsRepositoryUpdate();
-}
-
 - (UIStatusBarStyle)preferredStatusBarStyle {
     return UserPreferences.shared.statusBarStyle;
 }
@@ -328,26 +328,31 @@
         return;
 
     CGRect screenKeyboardFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    UIScreen *screen = UIScreen.mainScreen;
+    UIScreen *screen = self.view.window.screen ?: UIScreen.mainScreen;
     // notification.object is nil before iOS 16.1 and the correct UIScreen after iOS 16.1
-    if (notification.object != nil)
+    if ([notification.object isKindOfClass:UIScreen.class])
         screen = notification.object;
     CGRect keyboardFrame = [self.view convertRect:screenKeyboardFrame fromCoordinateSpace:screen.coordinateSpace];
     if (CGRectEqualToRect(keyboardFrame, CGRectZero))
         return;
     CGRect intersection = CGRectIntersection(keyboardFrame, self.view.bounds);
-    keyboardFrame = intersection;
-    NSLog(@"%@ %@", notification.name, @(keyboardFrame));
-    self.hasExternalKeyboard = keyboardFrame.size.height < 100;
-    CGFloat pad = CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(keyboardFrame);
+    BOOL intersects = !CGRectIsNull(intersection) && !CGRectIsEmpty(intersection);
+    self.hasExternalKeyboard = !intersects || intersection.size.height < 100;
+    if (@available(iOS 15.0, *))
+        return; // UIKit's layout guide handles keyboard movement and safe areas.
+
+    keyboardFrame = intersects ? intersection : CGRectZero;
+    CGFloat pad = self.view.safeAreaInsets.bottom;
     // The keyboard appears to be undocked. This means it can either be split or
     // truly floating. In the former case we want to keep the pad, but in the
     // latter we should fall back to the input accessory view instead of the
     // keyboard.
-    if (pad != keyboardFrame.size.height && keyboardFrame.size.width != UIScreen.mainScreen.bounds.size.width) {
+    if (intersects) {
+        pad = CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(keyboardFrame);
+    }
+    if (intersects && pad != keyboardFrame.size.height && keyboardFrame.size.width != self.view.bounds.size.width) {
         pad = MAX(self.view.safeAreaInsets.bottom, self.termView.inputAccessoryView.frame.size.height);
     }
-    // NSLog(@"pad %f", pad);
     self.bottomConstraint.constant = pad;
 
     BOOL initialLayout = self.termView.needsUpdateConstraints;

@@ -20,7 +20,8 @@
 // environment turns the translator off at run time (the BLR code stream keeps
 // its JIT layout). Tuning / diagnostics: ISH_JIT_PIN=0, ISH_JIT_LINK=0,
 // ISH_JIT_LOOP=0, ISH_JIT_SIMD=0, ISH_JIT_STATS=1, ISH_JIT_DUMP=<file>,
-// ISH_JIT_MAP=<file> (native code -> guest module and file offset).
+// ISH_JIT_MAP=<file> (native code -> guest module and file offset),
+// ISH_JIT_STUBS=0 (diagnostic inline PIC block-end slow paths).
 //
 // ISH_JIT_PIC=1 emits position-independent code (jit.c, "PIC"): nothing in it
 // depends on where the guest module or its blocks live, and a registry reuses
@@ -33,6 +34,8 @@
 // does the same in a JIT build.
 
 #ifdef ISH_JIT
+struct fiber_frame;
+extern __thread struct fiber_frame *jit_active_frame;
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -97,18 +100,45 @@ bool jit_chain_refused(struct fiber_block *from, int i, struct fiber_block *to);
 // running guest code.
 void jit_exec_ready(void);
 
-// Module and file offset of guest address pc in the address space of tlb, the
-// same in every process (-1: not in a module), and a module's path: the block
-// profiler (ISH_BLOCK_PROF_FILE) counts by these.
+// Profiling identity independent of a file-backed module's load address.
+// Caller holds the guest address space read lock; no backend initialisation.
 int jit_prof_locate(struct tlb *tlb, addr_t pc, uint64_t *off);
 void jit_module_path(int mod, char *buf, size_t size);
+// Dispatch profiler's explicit guest-exit flush (host _exit skips atexit).
+void dump_block_prof(void);
 
-// Host fault in native code: sync pinned guest registers into cpu_state.
-bool jit_crash_sync(void *ucontext);
+// Host fault: 1 = exact access checkpoint recovered; 0 = not native code;
+// -1 = unrecognised native fault, must NOT fall through to gadget/block replay.
+// Requires dispatch's trusted jit_active_frame. Does not redirect host context.
+int jit_crash_recover(void *ucontext);
 
 // Guest init is exiting: ISH_JIT_STATS=1 prints counters, ISH_JIT_DUMP=<file>
 // writes the code region.
 void jit_report(void);
+
+// Read-only target contract. Never initialises the backend, allocates/maps code,
+// reads environment or changes pinning. Convention fields are zero until normal
+// backend initialisation or explicit no-emitter preparation has published them;
+// layouts always reflect this build.
+struct jit_layout {
+    uint32_t ready, abi, code_version, emission_compiled;
+    uint32_t prologue_words, entry_off, n_pinned, pic;
+    uint64_t cpu_size, frame_size, block_size, tlb_entry_size;
+    uint64_t cpu_pc, cpu_regs, cpu_fp, cpu_cycle;
+    uint64_t frame_exit_sp, frame_saved_pc, fault_host_pc, fault_guest_pc, fault_addr, fault_write;
+    uint64_t block_code, block_native_entry, ctx_block, ctx_slot, ctx_far;
+    uint32_t pointer_bits, little_endian;
+};
+// Explicit startup preparation for a compiled no-emitter target. Selects the
+// same immutable PIC/pinning conventions used by image execution, without
+// enabling translation, accepting images or allocating executable memory.
+// Returns -1 in emitter builds; diagnostics themselves remain read-only.
+int jit_aot_prepare_layout(void);
+// Start compiled no-emitter execution only if all expected constructors survived
+// linking and their conventions match. Call before starting any guest threads.
+int jit_aot_start(unsigned expected_images);
+int jit_layout_read(struct jit_layout *layout); // -1 for NULL, 0 otherwise
+size_t jit_layout_describe(char *buf, size_t size); // bounded JSON, no initialisation
 
 // Human-readable state for /proc/ish/jit (mode, AOT images, hits per module).
 size_t jit_describe(char *buf, size_t size);

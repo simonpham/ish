@@ -1,97 +1,96 @@
 #!/usr/bin/env python3
-"""Pick the translations of a recording worth keeping in an image, by execution profile.
+"""Select module-relative block offsets for gen.py --keep.
 
-usage: hotblocks.py <recording.jsonl> <profile.txt>... [--coverage 0.999] [--max N] [--keep out.txt]
-
-profile.txt: the block profiler's "<module> <offset hex> <insns> <count>" lines (ISH_BLOCK_PROF_FILE, run with
-ISH_JIT=0 ISH_NO_CHAIN=1: about 3x the time the workload takes as gadgets). A translation is worth what it saves, the guest instructions it runs
-natively instead of as gadgets (count * insns of its block), and costs its native code: translations are taken by
-worth per byte until they cover the given share of the module's executed instructions. With several profiles
-(workloads), each is scaled to the same total first, so a short workload counts as much as a long one.
-
-With --max the image keeps that many translations: those for the coverage first, then the rest in the
-order the recording first translated them. Code that runs early (start-up, the runtime's core) serves
-workloads the profile never saw better than code that is merely rare in it: for node, 128000
-translations picked this way ran the node cases 0.9% faster than the first 123464 the recording made,
-and 5.9% faster than the 128000 worth most; all 155894 ran them 0.2% faster than those 128000.
+Profiles contain '<module path> <offset hex> <insns> <count>'. Each workload
+has equal weight after normalization. Rank dispatch-profiled guest instructions
+per native byte, then cover --coverage of the *recorded* profiled instructions.
+This is a selection heuristic, not a timing or speedup measurement. Report
+unrecorded coverage separately. ISH_BLOCK_PROF_FILE works in gadget-only builds
+without JIT support. Exact counts require gadgets (ISH_JIT=0 if compiled with
+JIT support) and DISABLE_BLOCK_CHAINING + DISABLE_RET_CACHE at compile time;
+otherwise these are dispatch samples. ISH_NO_CHAIN/ISH_NO_RETCACHE are not
+supported runtime switches. This checkout's exact no-chain runs also need
+ISH_ARM64_EAGER_PRECHAIN=0 and ISH_ARM64_EAGER_PRECHAIN_INCOMING=0: eager
+prepatching otherwise turns fake targets into host pointers despite no-chain.
 """
 import argparse
 import json
+import math
 import sys
 
-LEVELS = [0.9, 0.95, 0.99, 0.995, 0.999, 0.9995, 0.9999, 1.0]
 
-
-def load(rec, profs):
-    trans = []
-    mod = None
-    for line in open(rec):
-        if not line.startswith('{"mod"'):
-            continue
-        t = json.loads(line)
-        mod = t['mod']
-        trans.append((t['off'], 4 * sum(len(s['words']) for s in t['segs']), t['idx']))
-    if not trans:
-        sys.exit(f'❌ {rec}: no translations')
+def load(recording, profiles):
+    sizes = {}
+    module = None
+    with open(recording) as f:
+        for line in f:
+            row = json.loads(line)
+            if 'header' in row:
+                if row['header'].get('region_exhausted') or row['header'].get('region_full'):
+                    raise ValueError('incomplete recording: code arena exhausted')
+                continue
+            if module is not None and module != row['mod']:
+                raise ValueError('expected one module')
+            module = row['mod']
+            # --keep selects offsets, including all variants at that offset.
+            sizes[row['off']] = sizes.get(row['off'], 0) + 4 * sum(len(s['words']) for s in row['segs'])
+    if not sizes:
+        raise ValueError('no translations')
     worth = {}
-    for prof in profs:
+    for profile in profiles:
         one = {}
-        for line in open(prof):
-            f = line.split()
-            if len(f) == 4 and f[0] == mod:
-                one[int(f[1], 16)] = int(f[2]) * int(f[3])
-        if not one:
-            sys.exit(f'❌ {prof}: no blocks of {mod}')
+        with open(profile) as f:
+            for line in f:
+                fields = line.rsplit(None, 3)
+                if len(fields) != 4 or fields[0] != module:
+                    continue
+                off, insns, count = int(fields[1], 16), int(fields[2]), int(fields[3])
+                if off < 0 or insns < 0 or count < 0:
+                    raise ValueError('negative profile value')
+                one[off] = one.get(off, 0) + insns * count
         total = sum(one.values())
-        for off, w in one.items():
-            worth[off] = worth.get(off, 0) + w / total
-    return mod, trans, worth
+        if not total:
+            raise ValueError(f'{profile}: no executed instructions of {module}')
+        for off, value in one.items():
+            worth[off] = worth.get(off, 0) + value / total
+    return module, sizes, worth
+
+
+def select(sizes, worth, coverage):
+    if not math.isfinite(coverage) or not 0 < coverage <= 1:
+        raise ValueError('coverage must be in (0, 1]')
+    covered = sum(worth.get(off, 0) for off in sizes)
+    if not covered:
+        raise ValueError('recording and profiles have no executed blocks in common')
+    order = sorted(sizes, key=lambda off: (-worth.get(off, 0) / max(sizes[off], 1), off))
+    keep, acc = [], 0
+    for off in order:
+        if not worth.get(off, 0):
+            continue
+        keep.append(off)
+        acc += worth[off]
+        if acc >= coverage * covered - 1e-12:
+            break
+    return sorted(keep), covered
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('recording')
     ap.add_argument('profile', nargs='+')
     ap.add_argument('--coverage', type=float, default=0.999)
-    ap.add_argument('--max', type=int, help='keep at most this many translations')
-    ap.add_argument('--keep', help='write the kept block offsets here (for gen.py --keep)')
+    ap.add_argument('--keep', help='output offsets for gen.py --keep')
     args = ap.parse_args()
-
-    mod, trans, worth = load(args.recording, args.profile)
-    total = sum(worth.values())
-    recorded = {t[0] for t in trans}
-    covered = sum(w for off, w in worth.items() if off in recorded)
-    code = sum(t[1] for t in trans)
-    print(f'📼 {mod}: {len(trans)} translations, {code / 2**20:.1f} MB native code')
-    print(f'📊 {len(args.profile)} profile(s): {len(worth)} blocks; the recording has blocks for '
-          f'{covered / total:.3%} of them ({sum(1 for o in worth if o in recorded)} blocks)')
-
-    order = sorted(trans, key=lambda t: worth.get(t[0], 0) / max(t[1], 1), reverse=True)
-    rows, keep = [], order
-    acc = size = 0
-    levels = list(LEVELS)
-    for i, (off, sz, _) in enumerate(order):
-        acc += worth.get(off, 0)
-        size += sz
-        while levels and acc >= levels[0] * covered:
-            rows.append((levels.pop(0), i + 1, size))
-        if keep is order and acc >= args.coverage * covered:
-            keep = order[:i + 1]
-    rows.append(('all', len(order), code))
-    print('   coverage   translations   native code')
-    for lvl, n, sz in rows:
-        name = lvl if isinstance(lvl, str) else f'{lvl:.2%}'
-        print(f'   {name:>8}   {n:7d} {n / len(order):6.1%}   {sz / 2**20:6.1f} MB {sz / code:6.1%}')
-    if args.max:
-        keep = keep[:args.max]
-        chosen = set(keep)
-        keep += [t for t in sorted(trans, key=lambda t: t[2]) if t not in chosen][:args.max - len(keep)]
-    got = sum(worth.get(t[0], 0) for t in keep) / covered
-    print(f'✂️  keeping {len(keep)} translations, {sum(t[1] for t in keep) / 2**20:.1f} MB: '
-          f'{got:.4%} of the executed instructions')
+    try:
+        module, sizes, worth = load(args.recording, args.profile)
+        keep, covered = select(sizes, worth, args.coverage)
+    except (ValueError, KeyError, OSError) as error:
+        sys.exit(str(error))
+    print(f'{module}: {len(sizes)} recorded offsets; recording covers {covered / sum(worth.values()):.3%} of dispatch-profiled instructions')
+    print(f'keep {len(keep)} offsets, {sum(sizes[o] for o in keep)} native bytes; target {args.coverage:.3%} of recorded profiled instructions (not timing)')
     if args.keep:
         with open(args.keep, 'w') as f:
-            f.write('\n'.join(hex(o) for o in sorted(t[0] for t in keep)) + '\n')
+            f.write(''.join(f'{off:#x}\n' for off in keep))
 
 
 if __name__ == '__main__':

@@ -1,5 +1,6 @@
 #include <stdarg.h>
 #include "util/verbosetrace.h"
+#include <stdlib.h>
 #include <stdio.h>
 #include <limits.h>
 #include <string.h>
@@ -26,6 +27,7 @@
 #include "fs/dev.h"
 #include "fs/inode.h"
 #include "fs/real.h"
+#include "platform/platform.h"
 #define ISH_INTERNAL
 #include "fs/fake.h"
 
@@ -405,9 +407,15 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         if (flags & O_APPEND_) real_flags |= O_APPEND;
         if (flags & O_NONBLOCK_) real_flags |= O_NONBLOCK;
         if (flags & O_NOFOLLOW_) real_flags |= O_NOFOLLOW;
+        // Reserve the descriptor before a create/truncate can have effects.
+        fd = fd_create(&realfs_fdops);
+        if (fd == NULL)
+            return ERR_PTR(_ENOMEM);
         int fd_no = open(host_abs, real_flags, 0666);
         if (fd_no < 0) {
-            return ERR_PTR(errno_map());
+            int err = errno_map();
+            free(fd);
+            return ERR_PTR(err);
         }
         /* Bind-mount fast path opens the host file directly, bypassing
          * realfs_open. Emit the change event here so consumers (e.g. the
@@ -418,7 +426,6 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
         if (flags & (O_CREAT_ | O_TRUNC_ | O_WRONLY_ | O_RDWR_ | O_APPEND_)) {
             fakefs_record_change(path, FAKEFS_CHANGE_OP_WRITE);
         }
-        fd = fd_create(&realfs_fdops);
         fd->real_fd = fd_no;
         fd->dir = NULL;
     } else {
@@ -489,21 +496,14 @@ static struct fd *fakefs_open(struct mount *mount, const char *path, int flags, 
             return ERR_PTR(_ENOENT);
         }
     }
-    fd->ops = &fakefs_fdops;
-    // [T-ish-openat-inode-early-ref] Take the inode reference NOW, before
-    // generic_openat's fstat. With it held, an unlink racing this open finds
-    // the inode live in inode_check_orphaned and defers the metadata
-    // cleanup to our last close instead of deleting the row from under us —
-    // the invariant that inodes_lock-around-fstat in generic_openat
-    // (d57b6d26) exists for, established without holding that lock across
-    // a SQLite read. generic_openat sees fd->inode set and runs fstat
-    // unlocked. inode_get takes its own mount reference; fd->mount is set
-    // by the caller afterwards, as before.
+    // Retain the inode before generic_openat's fstat, keeping its expensive
+    // metadata read outside the global inode lock (OpenMinis a1e8b1e2).
     fd->inode = inode_get(mount, fd->fake_inode);
     if (fd->inode == NULL) {
         fd_close(fd);
         return ERR_PTR(_ENOMEM);
     }
+    fd->ops = &fakefs_fdops;
     return fd;
 }
 
@@ -749,8 +749,12 @@ static int fakefs_mknod(struct mount *mount, const char *path, mode_t_ mode, dev
     stat.rdev = 0;
     if (S_ISBLK(mode) || S_ISCHR(mode))
         stat.rdev = dev;
-    if (path_get_inode(fs, path) == 0)
+    ino_t inode = path_get_inode(fs, path);
+    if (inode == 0) {
         path_create(fs, path, &stat);
+    } else {
+        inode_write_stat(fs, inode, &stat);
+    }
     db_commit(fs);
     return 0;
 }
@@ -828,12 +832,17 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         struct stat real_stat;
         if (stat(host_stat_path, &real_stat) < 0)
             return errno_map();
-        /* Copy basic fields from real stat */
+        /* Match fstat's host identity and block metadata (OpenMinis 359a268d).
+         * Guest ownership/mode/inode are overlaid from fakefs below. */
+        memset(fake_stat, 0, sizeof(*fake_stat));
+        fake_stat->dev = dev_fake_from_real(real_stat.st_dev);
+        fake_stat->blksize = real_stat.st_blksize;
+        fake_stat->blocks = real_stat.st_blocks;
         fake_stat->size = real_stat.st_size;
         fake_stat->nlink = real_stat.st_nlink;
-        fake_stat->atime = real_stat.st_atimespec.tv_sec;
-        fake_stat->mtime = real_stat.st_mtimespec.tv_sec;
-        fake_stat->ctime = real_stat.st_ctimespec.tv_sec;
+        fake_stat->atime = platform_stat_atime_sec(&real_stat);
+        fake_stat->mtime = platform_stat_mtime_sec(&real_stat);
+        fake_stat->ctime = platform_stat_ctime_sec(&real_stat);
         err = 0;
     } else {
         err = realfs.stat(mount, path, fake_stat);
@@ -1142,11 +1151,11 @@ static void __attribute__((constructor)) init_fake_fdops() {
  * without escaping the sandbox (absolute symlinks fail on iOS). */
 static int create_relative_symlink(int root_fd, const char *host_link,
                                     const char *host_path) {
-    /* Get the absolute path of root_fd (F_GETPATH resolves symlinks,
-     * e.g. /var -> /private/var on iOS) */
+    /* Get the absolute path of root_fd via the host FD-path ABI
+     * (F_GETPATH on Apple platforms, /proc/self/fd on Linux). */
     char root_abs[PATH_MAX];
-    if (fcntl(root_fd, F_GETPATH, root_abs) != 0) {
-        fprintf(stderr, "create_relative_symlink: F_GETPATH failed\n");
+    if (platform_fd_get_path(root_fd, root_abs, sizeof(root_abs)) < 0) {
+        fprintf(stderr, "create_relative_symlink: root fd path lookup failed\n");
         /* Fall back to absolute symlink */
         return symlinkat(host_path, root_fd, host_link);
     }
@@ -1221,11 +1230,11 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
     /* Log root_fd info for context */
     {
         char fd_path[PATH_MAX];
-        if (fcntl(g_fakefs_mount->root_fd, F_GETPATH, fd_path) == 0) {
+        if (platform_fd_get_path(g_fakefs_mount->root_fd, fd_path, sizeof(fd_path)) == 0) {
             fprintf(stderr, "fakefs_bind_mount: root_fd=%d path=\"%s\"\n",
                     g_fakefs_mount->root_fd, fd_path);
         } else {
-            fprintf(stderr, "fakefs_bind_mount: root_fd=%d (F_GETPATH failed)\n",
+            fprintf(stderr, "fakefs_bind_mount: root_fd=%d (fd path lookup failed)\n",
                     g_fakefs_mount->root_fd);
         }
     }

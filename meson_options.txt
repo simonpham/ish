@@ -2,11 +2,11 @@ option('log', type: 'string', value: '')
 option('nolog', type: 'string', value: '')
 option('log_handler', type: 'string', value: 'dprintf')
 
-option('engine', type: 'combo', choices: ['asbestos', 'unicorn'], value: 'asbestos')
-option('kernel', type: 'combo', choices: ['ish', 'linux'], value: 'ish')
+option('engine', type: 'combo', choices: ['asbestos'], value: 'asbestos')
+option('kernel', type: 'combo', choices: ['ish'], value: 'ish')
 option('kconfig', type: 'array', value: [])
 
-option('guest_arch', type: 'combo', choices: ['x86', 'arm64'], value: 'x86',
+option('guest_arch', type: 'combo', choices: ['arm64'], value: 'arm64',
        description: 'Guest architecture to emulate')
 
 option('vdso_c_args', type: 'string', value: '')

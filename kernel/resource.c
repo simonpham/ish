@@ -1,17 +1,7 @@
-#if __linux__
-// pull in RUSAGE_THREAD
-#define _GNU_SOURCE
-#include <sys/resource.h>
-#elif __APPLE__
-// pull in thread_info and friends
-#include <mach/mach.h>
-#else
-#error
-#endif
-
 #include <limits.h>
 #include <string.h>
 #include "kernel/calls.h"
+#include "platform/platform.h"
 
 static bool resource_valid(int resource) {
     return resource >= 0 && resource < RLIMIT_NLIMITS_;
@@ -160,54 +150,15 @@ dword_t sys_prlimit64(pid_t_ pid, dword_t resource, addr_t new_limit_addr, addr_
     return 0;
 }
 
-// [T-ish-port-leak-probe] Mach-port accounting hooks for the embedding app.
-//
-// The real implementations live in the Minis app's Swift side
-// (ResourceDiagnostics, exported via @_cdecl) and exist only when this
-// translation unit is linked into that app. Weak no-op defaults here mean
-// every other target — the standalone native/CLI build in particular — links
-// without them; the strong Swift definitions override these when present.
-//
-// Same pattern and rationale as `restore_termios` in kernel/exit.c.
-#if __APPLE__
-__attribute__((weak)) void minis_diag_note_thread_port_acquired(void) {}
-__attribute__((weak)) void minis_diag_note_thread_port_released(void) {}
-#endif
-
 struct rusage_ rusage_get_current() {
     // only the time fields are currently implemented
-    struct rusage_ rusage;
-#if __linux__
-    struct rusage usage;
-    int err = getrusage(RUSAGE_THREAD, &usage);
-    assert(err == 0);
-    rusage.utime.sec = usage.ru_utime.tv_sec;
-    rusage.utime.usec = usage.ru_utime.tv_usec;
-    rusage.stime.sec = usage.ru_stime.tv_sec;
-    rusage.stime.usec = usage.ru_stime.tv_usec;
-#elif __APPLE__
-    thread_basic_info_data_t info;
-    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    // [T-ish-port-leak-probe] `mach_thread_self()` returns a SEND RIGHT that
-    // the caller owns and must deallocate. This call site never did, and it is
-    // reached from do_exit (exit.c:125) — i.e. exactly once per guest task
-    // teardown, which is the shape the field data shows: port_count tracked
-    // guestForks at a ratio of 1.000 over 93k forks.
-    //
-    // Deallocated below, and instrumented so the next run can PROVE the
-    // accounting rather than infer it. The counters are read by the app's
-    // ResourceDiagnostics sampler.
-    mach_port_t self_thread = mach_thread_self();
-    thread_info(self_thread, THREAD_BASIC_INFO, (thread_info_t) &info, &count);
-    minis_diag_note_thread_port_acquired();
-    if (mach_port_deallocate(mach_task_self(), self_thread) == KERN_SUCCESS)
-        minis_diag_note_thread_port_released();
-    rusage.utime.sec = info.user_time.seconds;
-    rusage.utime.usec = info.user_time.microseconds;
-    rusage.stime.sec = info.system_time.seconds;
-    rusage.stime.usec = info.system_time.microseconds;
-#endif
-    return rusage;
+    struct platform_thread_cpu_usage usage = platform_get_thread_cpu_usage();
+    return (struct rusage_) {
+        .utime.sec = usage.user_sec,
+        .utime.usec = usage.user_usec,
+        .stime.sec = usage.system_sec,
+        .stime.usec = usage.system_usec,
+    };
 }
 
 static void timeval_add(struct timeval_ *dst, struct timeval_ *src) {
@@ -253,9 +204,8 @@ int_t sys_sched_getaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) 
             return _ESRCH;
     }
 
-    unsigned cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    { const char *e = getenv("ISH_FAKE_NCPU"); if (e) { int n = atoi(e); if (n > 0) cpus = n; } }
-    char cpuset[cpus / 8 + 1];
+    unsigned cpus = PLATFORM_GUEST_CPU_COUNT;
+    char cpuset[(PLATFORM_GUEST_CPU_COUNT + 7) / 8];
     if (cpusetsize < sizeof(cpuset))
         return _EINVAL;
     memset(cpuset, 0, sizeof(cpuset));
@@ -268,6 +218,17 @@ int_t sys_sched_getaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr) 
 }
 int_t sys_sched_setaffinity(pid_t_ UNUSED(pid), dword_t UNUSED(cpusetsize), addr_t UNUSED(cpuset_addr)) {
     // meh
+    return 0;
+}
+
+int_t sys_getcpu(addr_t cpu_addr, addr_t node_addr, addr_t UNUSED(tcache_addr)) {
+    STRACE("getcpu(%#llx, %#llx)", (unsigned long long)cpu_addr, (unsigned long long)node_addr);
+    dword_t cpu = 0;
+    dword_t node = 0;
+    if (cpu_addr && user_put(cpu_addr, cpu))
+        return _EFAULT;
+    if (node_addr && user_put(node_addr, node))
+        return _EFAULT;
     return 0;
 }
 
@@ -287,18 +248,26 @@ int_t sys_sched_getparam(pid_t_ UNUSED(pid), addr_t param_addr) {
         return _EFAULT;
     return 0;
 }
+int64_t sys_sched_setparam(pid_t_ UNUSED(pid), addr_t param_addr) {
+    int_t sched_priority;
+    if (user_get(param_addr, sched_priority))
+        return _EFAULT;
+    // iSH does not emulate guest scheduling priority, but many managed
+    // runtimes treat sched_setparam failure as fatal during worker setup.
+    // Accept readable requests as a no-op compatibility success.
+    return 0;
+}
 #define SCHED_OTHER_ 0
 int_t sys_sched_getscheduler(pid_t_ UNUSED(pid)) {
     return SCHED_OTHER_;
 }
-int_t sys_sched_setscheduler(pid_t_ UNUSED(pid), int_t policy, addr_t param_addr) {
-    if (policy != SCHED_OTHER_)
-        return _EINVAL;
+int64_t sys_sched_setscheduler(pid_t_ UNUSED(pid), int_t UNUSED(policy), addr_t param_addr) {
     int_t sched_priority;
     if (user_get(param_addr, sched_priority))
         return _EFAULT;
-    if (sched_priority != 0)
-        return _EINVAL;
+    // Same compatibility policy as sched_setparam: scheduling policy/priority
+    // changes are not represented internally, but should not abort runtimes
+    // that merely try to tune helper threads.
     return 0;
 }
 

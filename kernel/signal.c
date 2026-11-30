@@ -17,8 +17,42 @@
 int xsave_extra = 0;
 int fxsave_extra = 0;
 static void sigmask_set(sigset_t_ set);
-static void altstack_to_user(struct sighand *sighand, struct stack_t_ *user_stack);
-static bool is_on_altstack(addr_t sp, struct sighand *sighand);
+static void altstack_to_user(struct task *task, struct stack_t_ *user_stack);
+
+struct signalfd_siginfo_ {
+    uint32_t signo;
+    int32_t err;
+    int32_t code;
+    uint32_t pid;
+    uint32_t uid;
+    uint32_t fd;
+    uint32_t tid;
+    uint32_t band;
+    uint32_t overrun;
+    uint32_t trapno;
+    int32_t status;
+    int32_t int_;
+    uint64_t ptr;
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t addr;
+    uint16_t addr_lsb;
+    uint8_t pad[46];
+};
+
+_Static_assert(sizeof(struct signalfd_siginfo_) == 128, "signalfd_siginfo size");
+
+static ssize_t signalfd_read(struct fd *fd, void *buf, size_t bufsize);
+static int signalfd_close(struct fd *fd);
+static int signalfd_getflags(struct fd *fd);
+static int signalfd_setflags(struct fd *fd, dword_t flags);
+static const struct fd_ops signalfd_ops = {
+    .read = signalfd_read,
+    .close = signalfd_close,
+    .getflags = signalfd_getflags,
+    .setflags = signalfd_setflags,
+};
+static bool is_on_altstack(addr_t sp, struct task *task);
 
 static int signal_is_blockable(int sig) {
     return sig != SIGKILL_ && sig != SIGSTOP_;
@@ -59,6 +93,8 @@ static int signal_action(struct sighand *sighand, int sig) {
 // duplicate as "already pending" loses a resume and wedges the GC handshake.
 #define SIGRTMIN_ 32
 static void deliver_signal_unlocked(struct task *task, int sig, struct siginfo_ info) {
+    // Same lock as token publication: closes early-miss/late-queue race.
+    if (native_cancel_request_locked(task, sig)) return;
     if (sig < SIGRTMIN_ && sigset_has(task->pending, sig))
         return;
 
@@ -68,8 +104,10 @@ static void deliver_signal_unlocked(struct task *task, int sig, struct siginfo_ 
     sigqueue->info.sig = sig;
     list_add_tail(&task->queue, &sigqueue->queue);
 
-    if (sigset_has(task->blocked & ~task->waiting, sig) && signal_is_blockable(sig))
+    if (sigset_has(task->blocked & ~task->waiting, sig) && signal_is_blockable(sig)) {
+        notify(&task->pause);
         return;
+    }
 
     if (task != current) {
         pthread_kill(task->thread, SIGUSR1);
@@ -108,15 +146,16 @@ void send_signal(struct task *task, int sig, struct siginfo_ info) {
     if (task->zombie || task->exiting)
         return;
 #ifdef GUEST_ARM64
-    if ((sig == SIGTRAP_ || sig == SIGABRT_ || sig == SIGILL_ || sig == SIGSEGV_ || sig == SIGBUS_)
-        && ish_exec_trace())
-        fprintf(stderr, "SIGNAL_TRACE: sig=%d pc=0x%llx pid=%d sp=0x%llx lr=0x%llx fault=0x%llx\n",
-                sig, (unsigned long long)task->cpu.pc, task->pid,
-                (unsigned long long)task->cpu.sp,
-                (unsigned long long)task->cpu.regs[30],
-                (unsigned long long)task->cpu.segfault_addr);
+    extern volatile bool g_trace_faults;
+    if (g_trace_faults &&
+        (sig == SIGTRAP_ || sig == SIGABRT_ || sig == SIGILL_ || sig == SIGSEGV_ || sig == SIGBUS_))
+        fprintf(stderr, "SIGNAL_TRACE: sig=%d pc=0x%llx pid=%d\n",
+                sig, (unsigned long long)task->cpu.pc, task->pid);
 #endif
 
+    // Eligible cooperative cancellation is a token request, not host kill or
+    // asynchronous pthread cancellation. Cleanup precedes guest termination.
+    if (native_cancel_request(task, sig)) return;
     // Native offload: forward signal to the host native process
     if (native_offload_forward_signal(task, sig))
         return;
@@ -173,7 +212,11 @@ int send_group_signal(dword_t pgid, int sig, struct siginfo_ info) {
 static addr_t sigreturn_trampoline(const char *name) {
     addr_t sigreturn_addr = vdso_symbol(name);
     if (sigreturn_addr == 0) {
+#if defined(GUEST_ARM64)
+        return 0;
+#else
         die("sigreturn not found in vdso, this should never happen");
+#endif
     }
     return current->mm->vdso + sigreturn_addr;
 }
@@ -323,7 +366,7 @@ static void setup_sigcontext(struct sigcontext_ *sc, struct cpu_state *cpu) {
     sc->trapno = cpu->trapno;
     if (cpu->trapno == INT_GPF)
         sc->cr2 = cpu->segfault_addr;
-    // TODO more shit
+    // Remaining legacy compatibility sigcontext fields are left at zero.
     sc->oldmask = current->blocked & 0xffffffff;
 }
 #endif
@@ -348,14 +391,24 @@ static void setup_sigframe(struct siginfo_ *info, struct sigframe_ *frame) {
 
 static void setup_rt_sigframe(struct siginfo_ *info, struct rt_sigframe_ *frame) {
     frame->restorer = sigreturn_trampoline("__kernel_rt_sigreturn");
+#if defined(GUEST_ARM64)
+    if (frame->restorer == 0) {
+        static const uint32_t rt_retcode[] = {
+            0xd2801168, // mov x8, #139
+            0xd4000001, // svc #0
+        };
+        memcpy(frame->retcode, rt_retcode, sizeof(rt_retcode));
+    }
+#endif
     frame->sig = info->sig;
     frame->info = *info;
     frame->uc.flags = 0;
     frame->uc.link = 0;
-    altstack_to_user(current->sighand, &frame->uc.stack);
+    altstack_to_user(current, &frame->uc.stack);
     setup_sigcontext(&frame->uc.mcontext, &current->cpu);
     frame->uc.sigmask = current->blocked;
 
+#if !defined(GUEST_ARM64)
     static const struct {
         uint8_t mov;
         uint32_t nr_rt_sigreturn;
@@ -367,6 +420,7 @@ static void setup_rt_sigframe(struct siginfo_ *info, struct rt_sigframe_ *frame)
         .int80 = 0x80cd,
     };
     memcpy(frame->retcode, &rt_retcode, sizeof(rt_retcode));
+#endif
 }
 
 static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
@@ -388,65 +442,19 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
         case SIGNAL_KILL:
             unlock(&sighand->lock); // do_exit must be called without this lock
 #ifdef GUEST_ARM64
-            // V8's IMMEDIATE_CRASH() uses BRK #0 on ARM64 (delivers SIGTRAP).
-            // Generic recovery: unwind the current function frame and return 0
-            // to the caller. This lets V8 continue past non-fatal CHECKs.
-            if (sig == SIGTRAP_) {
-                struct cpu_state *cpu = &current->cpu;
-                if (ish_exec_trace())
-                    fprintf(stderr, "V8_SIGTRAP: pc=0x%llx x0=0x%llx sp=%llx fp=%llx lr=%llx\n",
-                            (unsigned long long)cpu->pc,
-                            (unsigned long long)cpu->regs[0],
-                            (unsigned long long)cpu->sp,
-                            (unsigned long long)cpu->regs[29],
-                            (unsigned long long)cpu->regs[30]);
-                // Only treat as "clean exit 0" if this process has already
-                // committed to V8 abort (printed the V8 fatal preamble to
-                // stderr). Otherwise preserve normal SIGTRAP semantics so
-                // legitimate errors / debugger traps aren't masked.
-                //
-                // Required for npx: npm's inner V8 throws non-fatal CHECKs
-                // (e.g. Handle location_==nullptr during worker teardown)
-                // AFTER all side-effects have landed on disk. Exit 0 lets
-                // npx's outer shell pipeline continue to the actual install
-                // step. Without this gate npx reports failure but the
-                // install actually succeeded.
-                if (current->group && current->group->v8_aborting) {
-                    do_exit_group(0);
-                } else {
-                    do_exit_group(sig);
-                }
-                return;
-            }
-            if (sig == SIGABRT_) {
-                struct cpu_state *cpu = &current->cpu;
-                if (ish_exec_trace())
-                    fprintf(stderr, "V8_SIGABRT: pc=0x%llx sp=%llx fp=%llx lr=%llx\n",
-                            (unsigned long long)cpu->pc,
-                            (unsigned long long)cpu->sp,
-                            (unsigned long long)cpu->regs[29],
-                            (unsigned long long)cpu->regs[30]);
-                // Like SIGTRAP: v8_aborting → exit 0; otherwise preserve
-                // abort() exit semantics.
-                if (current->group && current->group->v8_aborting) {
-                    do_exit_group(0);
-                } else {
-                    do_exit_group(sig);
-                }
-                return;
-            }
-            // V8 scope corruption GPF cascade: the deep frame unwind in
-            // handle_interrupt may leave a background thread with a corrupt
-            // PC pointing into the V8 heap. When that thread tries to
-            // execute "code" at a heap address, it gets SIGILL.
-            // Flush the host-side stdout/stderr pipes before killing the
-            // process group, so buffered output (e.g. npm help) is visible.
-            if (sig == SIGILL_ || sig == SIGBUS_) {
-                struct cpu_state *cpu = &current->cpu;
-                if (cpu->pc >= 0xb0000000 && cpu->pc < 0xf0000000) {
-                    do_exit_group(1 << 8);
-                    return;
-                }
+            if (sig == SIGTRAP_ || sig == SIGABRT_ || sig == SIGILL_ ||
+                    sig == SIGSEGV_ || sig == SIGBUS_) {
+                const struct cpu_state *cpu = &current->cpu;
+                lock(&pids_lock);
+                pid_t_ leader_pid = current->group->leader->pid;
+                pid_t_ parent_pid = current->group->leader->parent ? current->group->leader->parent->pid : 0;
+                unlock(&pids_lock);
+                fprintf(stderr, "GUEST_FATAL: sig=%d pid=%d leader=%d parent=%d pc=0x%llx sp=0x%llx fp=0x%llx lr=0x%llx\n",
+                        sig, current->pid, leader_pid, parent_pid,
+                        (unsigned long long)cpu->pc,
+                        (unsigned long long)cpu->sp,
+                        (unsigned long long)cpu->regs[29],
+                        (unsigned long long)cpu->regs[30]);
             }
             // If this process has already committed to a V8 fatal abort
             // (printed the V8 fatal preamble to stderr), treat any
@@ -456,7 +464,8 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
             // callers. Without v8_aborting set, fall through to normal
             // SIGSEGV semantics so legitimate user-program crashes still
             // surface as "Segmentation fault" / non-zero exit.
-            if (sig == SIGSEGV_ && current->group && current->group->v8_aborting) {
+            if ((sig == SIGSEGV_ || sig == SIGTRAP_ || sig == SIGABRT_) &&
+                    current->group && current->group->v8_aborting) {
                 do_exit_group(0);
                 return;
             }
@@ -513,6 +522,8 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
 #if defined(GUEST_ARM64)
     // ARM64 spec: exceptions clear the exclusive monitor
     current->cpu.excl_addr = UINT64_MAX;
+    current->cpu.excl_pair_addr = UINT64_MAX;
+    current->cpu.excl_pair_size = 0;
     current->cpu.regs[0] = info->sig;
     current->cpu.pc = sighand->action[info->sig].handler;
     addr_t sp = current->cpu.sp;  // Use addr_t (64-bit) for ARM64
@@ -521,24 +532,14 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     current->cpu.eip = sighand->action[info->sig].handler;
     dword_t sp = current->cpu.esp;
 #endif
-    // Only switch to the alternate signal stack when the handler was
-    // registered with SA_ONSTACK. iSH previously switched whenever an altstack
-    // existed at all, ignoring the flag — that put EVERY handler on the
-    // altstack. JSC's GC installs an altstack (for SIGSEGV) but registers its
-    // SIGPWR thread-suspend handler WITHOUT SA_ONSTACK: that handler compares
-    // the interrupted sp against the thread's own stack bounds to decide
-    // whether to actually suspend (sem_post + sigsuspend) or bail. Running it
-    // on the altstack made sp fall outside those bounds, so the handler took
-    // the bail path and never parked — the GC suspender then re-signalled
-    // forever (the claude-cli startup deadlock).
-    if ((action->flags & SA_ONSTACK_) && sighand->altstack &&
-            !is_on_altstack(sp, sighand)) {
-        sp = sighand->altstack + sighand->altstack_size;
+    if ((sighand->action[info->sig].flags & SA_ONSTACK_) &&
+            current->altstack && !is_on_altstack(sp, current)) {
+        sp = current->altstack + current->altstack_size;
     }
     if (xsave_extra) {
         // do as the kernel does
         // this is superhypermega condensed version of fpu__alloc_mathframe in
-        // arch/x86/kernel/fpu/signal.c
+        // Linux kernel signal-frame FPU reserve marker behavior.
         sp -= xsave_extra;
         sp &=~ 0x3f;
         sp -= fxsave_extra;
@@ -580,15 +581,21 @@ static void receive_signal(struct sighand *sighand, struct siginfo_ *info) {
     // install frame
     if (user_write(sp, &frame, frame_size)) {
         printk("failed to install frame for %d at %#x\n", info->sig, sp);
-        deliver_signal(current, SIGSEGV_, SIGINFO_NIL);
+        // receive_signals holds sighand->lock. Recursive delivery deadlocks and
+        // cannot make an unavailable stack usable. Terminate after unlocking.
+        unlock(&current->sighand->lock);
+        do_exit_group(SIGSEGV_);
     }
 
 #if defined(GUEST_ARM64)
     // Set LR to the signal return trampoline.
-    if (need_siginfo)
-        current->cpu.regs[30] = frame.rt_sigframe.restorer;
-    else
+    if (need_siginfo) {
+        current->cpu.regs[30] = frame.rt_sigframe.restorer != 0
+            ? frame.rt_sigframe.restorer
+            : sp + offsetof(struct rt_sigframe_, retcode);
+    } else {
         current->cpu.regs[30] = frame.sigframe.restorer;
+    }
 #endif
 
     if (action->flags & SA_RESETHAND_)
@@ -739,10 +746,10 @@ int64_t sys_rt_sigreturn() {
 
     lock(&current->sighand->lock);
     // FIXME this duplicates logic from sys_sigaltstack
-    if (!is_on_altstack(sp, current->sighand) &&
+    if (!is_on_altstack(sp, current) &&
             frame.uc.stack.size >= MINSIGSTKSZ_) {
-        current->sighand->altstack = frame.uc.stack.stack;
-        current->sighand->altstack_size = frame.uc.stack.size;
+        current->altstack = frame.uc.stack.stack;
+        current->altstack_size = frame.uc.stack.size;
     }
     sigmask_set(frame.uc.sigmask);
     unlock(&current->sighand->lock);
@@ -942,20 +949,130 @@ int_t sys_rt_sigpending(addr_t set_addr, dword_t size) {
     return user_put_sigset(set_addr, size, pending);
 }
 
-static bool is_on_altstack(addr_t sp, struct sighand *sighand) {
-    return sp > sighand->altstack && sp <= sighand->altstack + sighand->altstack_size;
+static void signalfd_fill_siginfo(struct signalfd_siginfo_ *out, const struct siginfo_ *in) {
+    memset(out, 0, sizeof(*out));
+    out->signo = in->sig;
+    out->err = in->sig_errno;
+    out->code = in->code;
+    if (in->code == SI_USER_ || in->code == SI_TKILL_ || in->code == SI_TIMER_) {
+        out->pid = in->kill.pid;
+        out->uid = in->kill.uid;
+    }
+    if (in->sig == SIGCHLD_) {
+        out->pid = in->child.pid;
+        out->uid = in->child.uid;
+        out->status = in->child.status;
+        out->utime = in->child.utime;
+        out->stime = in->child.stime;
+    }
+    if (in->sig == SIGSEGV_ || in->sig == SIGBUS_ || in->sig == SIGILL_ || in->sig == SIGFPE_)
+        out->addr = in->fault.addr;
 }
 
-static void altstack_to_user(struct sighand *sighand, struct stack_t_ *user_stack) {
-    user_stack->stack = sighand->altstack;
-    user_stack->size = sighand->altstack_size;
+static bool signalfd_dequeue_locked(sigset_t_ mask, struct siginfo_ *info) {
+    struct sigqueue *sigqueue, *tmp;
+    list_for_each_entry_safe(&current->queue, sigqueue, tmp, queue) {
+        if (sigset_has(mask, sigqueue->info.sig)) {
+            list_remove(&sigqueue->queue);
+            sigset_del(&current->pending, sigqueue->info.sig);
+            *info = sigqueue->info;
+            free(sigqueue);
+            return true;
+        }
+    }
+    return false;
+}
+
+static ssize_t signalfd_read(struct fd *fd, void *buf, size_t bufsize) {
+    if (bufsize < sizeof(struct signalfd_siginfo_))
+        return _EINVAL;
+    sigset_t_ mask = (sigset_t_)(uintptr_t)fd->data;
+    size_t count = 0;
+    lock(&current->sighand->lock);
+    for (;;) {
+        struct siginfo_ info;
+        if (signalfd_dequeue_locked(mask, &info)) {
+            struct signalfd_siginfo_ out;
+            signalfd_fill_siginfo(&out, &info);
+            memcpy((char *)buf + count, &out, sizeof(out));
+            count += sizeof(out);
+            if (count + sizeof(out) > bufsize)
+                break;
+            continue;
+        }
+        if (count > 0)
+            break;
+        if (fd->flags & O_NONBLOCK_) {
+            unlock(&current->sighand->lock);
+            return _EAGAIN;
+        }
+        int err = wait_for(&current->pause, &current->sighand->lock, NULL);
+        if (err < 0 && err != _EINTR) {
+            unlock(&current->sighand->lock);
+            return err;
+        }
+    }
+    unlock(&current->sighand->lock);
+    return count;
+}
+
+static int signalfd_close(struct fd *fd) {
+    (void)fd;
+    return 0;
+}
+
+static int signalfd_getflags(struct fd *fd) {
+    return fd->flags;
+}
+
+static int signalfd_setflags(struct fd *fd, dword_t flags) {
+    fd->flags = (fd->flags & ~O_NONBLOCK_) | (flags & O_NONBLOCK_);
+    return 0;
+}
+
+int_t sys_signalfd4(int_t fd_no, addr_t mask_addr, size_t mask_size, int_t flags) {
+    STRACE("signalfd4(%d, %#x, %#zx, %#x)", fd_no, mask_addr, mask_size, flags);
+    if (flags & ~(O_CLOEXEC_ | O_NONBLOCK_))
+        return _EINVAL;
+    sigset_t_ mask;
+    int err = user_get_sigset(mask_addr, mask_size, &mask);
+    if (err < 0)
+        return err;
+    // The kernel silently removes SIGKILL/SIGSTOP from the signalfd mask.
+    sigset_del(&mask, SIGKILL_);
+    sigset_del(&mask, SIGSTOP_);
+    if (fd_no >= 0) {
+        struct fd *fd = f_get(fd_no);
+        if (fd == NULL)
+            return _EBADF;
+        if (fd->ops != &signalfd_ops)
+            return _EINVAL;
+        fd->data = (void *)(uintptr_t)mask;
+        fd_setflags(fd, flags & O_NONBLOCK_);
+        return fd_no;
+    }
+    struct fd *fd = adhoc_fd_create(&signalfd_ops);
+    if (fd == NULL)
+        return _ENOMEM;
+    fd->data = (void *)(uintptr_t)mask;
+    fd->stat.mode = S_IFIFO | 0600;
+    return f_install(fd, flags);
+}
+
+static bool is_on_altstack(addr_t sp, struct task *task) {
+    return task->altstack != 0 && sp > task->altstack && sp <= task->altstack + task->altstack_size;
+}
+
+static void altstack_to_user(struct task *task, struct stack_t_ *user_stack) {
+    user_stack->stack = task->altstack;
+    user_stack->size = task->altstack_size;
     user_stack->flags = 0;
-    if (sighand->altstack == 0)
+    if (task->altstack == 0)
         user_stack->flags |= SS_DISABLE_;
 #if defined(GUEST_ARM64)
-    if (is_on_altstack(current->cpu.sp, sighand))
+    if (is_on_altstack(current->cpu.sp, task))
 #else
-    if (is_on_altstack(current->cpu.esp, sighand))
+    if (is_on_altstack(current->cpu.esp, task))
 #endif
         user_stack->flags |= SS_ONSTACK_;
 }
@@ -966,7 +1083,7 @@ dword_t sys_sigaltstack(addr_t ss_addr, addr_t old_ss_addr) {
     lock(&sighand->lock);
     if (old_ss_addr != 0) {
         struct stack_t_ old_ss;
-        altstack_to_user(sighand, &old_ss);
+        altstack_to_user(current, &old_ss);
         if (user_put(old_ss_addr, old_ss)) {
             unlock(&sighand->lock);
             return _EFAULT;
@@ -974,9 +1091,9 @@ dword_t sys_sigaltstack(addr_t ss_addr, addr_t old_ss_addr) {
     }
     if (ss_addr != 0) {
 #if defined(GUEST_ARM64)
-        if (is_on_altstack(current->cpu.sp, sighand)) {
+        if (is_on_altstack(current->cpu.sp, current)) {
 #else
-        if (is_on_altstack(current->cpu.esp, sighand)) {
+        if (is_on_altstack(current->cpu.esp, current)) {
 #endif
             unlock(&sighand->lock);
             return _EPERM;
@@ -987,14 +1104,15 @@ dword_t sys_sigaltstack(addr_t ss_addr, addr_t old_ss_addr) {
             return _EFAULT;
         }
         if (ss.flags & SS_DISABLE_) {
-            sighand->altstack = 0;
+            current->altstack = 0;
+            current->altstack_size = 0;
         } else {
             if (ss.size < MINSIGSTKSZ_) {
                 unlock(&sighand->lock);
                 return _ENOMEM;
             }
-            sighand->altstack = ss.stack;
-            sighand->altstack_size = ss.size;
+            current->altstack = ss.stack;
+            current->altstack_size = ss.size;
         }
     }
     unlock(&sighand->lock);
@@ -1092,7 +1210,7 @@ int_t sys_rt_sigtimedwait(addr_t set_addr, addr_t info_addr, addr_t timeout_addr
     return info.sig;
 }
 
-static int kill_task(struct task *task, dword_t sig) {
+static int kill_task(struct task *task, dword_t sig, int code) {
     if (!superuser() &&
             current->uid != task->uid &&
             current->uid != task->suid &&
@@ -1100,7 +1218,7 @@ static int kill_task(struct task *task, dword_t sig) {
             current->euid != task->suid)
         return _EPERM;
     struct siginfo_ info = {
-        .code = SI_USER_,
+        .code = code,
         .kill.pid = current->pid,
         .kill.uid = current->uid,
     };
@@ -1108,7 +1226,7 @@ static int kill_task(struct task *task, dword_t sig) {
     return 0;
 }
 
-static int kill_group(pid_t_ pgid, dword_t sig) {
+static int kill_group(pid_t_ pgid, dword_t sig, int code) {
     struct pid *pid = pid_get(pgid);
     if (pid == NULL) {
         unlock(&pids_lock);
@@ -1117,7 +1235,7 @@ static int kill_group(pid_t_ pgid, dword_t sig) {
     struct tgroup *tgroup;
     int err = _EPERM;
     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
-        int kill_err = kill_task(tgroup->leader, sig);
+        int kill_err = kill_task(tgroup->leader, sig, code);
         // killing a group should return an error only if no process can be signaled
         if (err == _EPERM)
             err = kill_err;
@@ -1125,20 +1243,20 @@ static int kill_group(pid_t_ pgid, dword_t sig) {
     return err;
 }
 
-static int kill_everything(dword_t sig) {
+static int kill_everything(dword_t sig, int code) {
     int err = _EPERM;
     for (int i = 2; i < MAX_PID; i++) {
         struct task *task = pid_get_task(i);
         if (task == NULL || task == current || !task_is_leader(task))
             continue;
-        int kill_err = kill_task(task, sig);
+        int kill_err = kill_task(task, sig, code);
         if (err == _EPERM)
             err = kill_err;
     }
     return err;
 }
 
-static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid) {
+static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid, int code) {
     STRACE("kill(%d, %d)", pid, sig);
     if (sig >= NUM_SIGS)
         return _EINVAL;
@@ -1149,9 +1267,9 @@ static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid) {
     lock(&pids_lock);
 
     if (pid == -1) {
-        err = kill_everything(sig);
+        err = kill_everything(sig, code);
     } else if (pid < 0) {
-        err = kill_group(-pid, sig);
+        err = kill_group(-pid, sig, code);
     } else {
         struct task *task = pid_get_task(pid);
         if (task == NULL) {
@@ -1165,7 +1283,7 @@ static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid) {
             return _ESRCH;
         }
 
-        err = kill_task(task, sig);
+        err = kill_task(task, sig, code);
     }
 
     unlock(&pids_lock);
@@ -1173,15 +1291,15 @@ static int do_kill(pid_t_ pid, dword_t sig, pid_t_ tgid) {
 }
 
 dword_t sys_kill(pid_t_ pid, dword_t sig) {
-    return do_kill(pid, sig, 0);
+    return do_kill(pid, sig, 0, SI_USER_);
 }
 dword_t sys_tgkill(pid_t_ tgid, pid_t_ tid, dword_t sig) {
     if (tid <= 0 || tgid <= 0)
         return _EINVAL;
-    return do_kill(tid, sig, tgid);
+    return do_kill(tid, sig, tgid, SI_TKILL_);
 }
 dword_t sys_tkill(pid_t_ tid, dword_t sig) {
     if (tid <= 0)
         return _EINVAL;
-    return do_kill(tid, sig, 0);
+    return do_kill(tid, sig, 0, SI_TKILL_);
 }

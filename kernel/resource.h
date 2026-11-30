@@ -70,12 +70,14 @@ dword_t sys_getrusage(dword_t who, addr_t rusage_addr);
 
 int_t sys_sched_getaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr);
 int_t sys_sched_setaffinity(pid_t_ pid, dword_t cpusetsize, addr_t cpuset_addr);
+int_t sys_getcpu(addr_t cpu_addr, addr_t node_addr, addr_t tcache_addr);
 int_t sys_getpriority(int_t which, pid_t_ who);
 int_t sys_setpriority(int_t which, pid_t_ who, int_t prio);
 
 int_t sys_sched_getparam(pid_t_ pid, addr_t param_addr);
+int64_t sys_sched_setparam(pid_t_ pid, addr_t param_addr);
 int_t sys_sched_getscheduler(pid_t_ UNUSED(pid));
-int_t sys_sched_setscheduler(pid_t_ UNUSED(pid), int_t policy, addr_t param_addr);
+int64_t sys_sched_setscheduler(pid_t_ UNUSED(pid), int_t policy, addr_t param_addr);
 int_t sys_sched_get_priority_max(int_t policy);
 
 int_t sys_ioprio_set(int_t UNUSED(which), int_t UNUSED(who), int_t UNUSED(ioprio));

@@ -29,6 +29,7 @@ struct inode_data *inode_get_unlocked(struct mount *mount, ino_t ino) {
         if (inode == NULL)
             return NULL;
         inode->refcount = 0;
+        inode->orphan_pending = false;
         inode->number = ino;
         mount_retain(mount);
         inode->mount = mount;

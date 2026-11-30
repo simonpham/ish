@@ -9,33 +9,35 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(__aarch64__)
 #include <sys/sysctl.h>
-#elif defined(__linux__)
+#elif defined(__linux__) && defined(__aarch64__)
 #include <sys/auxv.h>
+#include <asm/hwcap.h>
 #endif
 
-/*
- * Whether the host CPU has the SHA512 instructions (FEAT_SHA512). The SHA512
- * gadgets in crypto.S run them natively when it does and call the helpers
- * below when it does not: A11/A12 devices lack them, and a guest that uses
- * them regardless of HWCAP (codex, apk) killed the app with SIGILL.
- * ISH_HOST_SHA512=0 forces the software path (for testing).
+/* FEAT_SHA512 is optional even on hosts with SHA1/SHA256. Never probe by
+ * executing it: an absent feature would SIGILL. Only "0" is an override;
+ * other values must not enable unsupported instructions. Works without JIT.
  */
 unsigned char ish_host_sha512 = 0;
 
 __attribute__((constructor)) static void detect_host_sha512(void) {
     const char *force = getenv("ISH_HOST_SHA512");
-    if (force != NULL) {
-        ish_host_sha512 = force[0] != '0';
+    ish_host_sha512 = 0;
+    if (force != NULL && strcmp(force, "0") == 0)
         return;
+#if defined(__APPLE__) && defined(__aarch64__)
+    int value = 0;
+    size_t size = sizeof(value);
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA512", &value, &size, NULL, 0) != 0) {
+        value = 0;
+        size = sizeof(value);
+        if (sysctlbyname("hw.optional.armv8_2_sha512", &value, &size, NULL, 0) != 0)
+            return;
     }
-#if defined(__APPLE__)
-    int v = 0;
-    size_t n = sizeof(v);
-    if (sysctlbyname("hw.optional.armv8_2_sha512", &v, &n, NULL, 0) == 0)
-        ish_host_sha512 = v != 0;
-#elif defined(__linux__) && defined(HWCAP_SHA512)
+    ish_host_sha512 = size == sizeof(value) && value != 0;
+#elif defined(__linux__) && defined(__aarch64__) && defined(HWCAP_SHA512)
     ish_host_sha512 = (getauxval(AT_HWCAP) & HWCAP_SHA512) != 0;
 #endif
 }
@@ -544,10 +546,12 @@ static inline uint64_t sha512_s1(uint64_t x) {
 }
 
 void sha512su1_helper(uint64_t *vd, uint64_t *vn, uint64_t *vm) {
-    uint64_t d0 = vd[0];
-    uint64_t d1 = vd[1];
-    vd[0] = d0 + sha512_s1(vn[0]) + vm[0];
-    vd[1] = d1 + sha512_s1(vn[1]) + vm[1];
+    // Snapshot all inputs before stores, including overlapping source aliases.
+    uint64_t d0 = vd[0], d1 = vd[1];
+    uint64_t n0 = vn[0], n1 = vn[1];
+    uint64_t m0 = vm[0], m1 = vm[1];
+    vd[0] = d0 + sha512_s1(n0) + m0;
+    vd[1] = d1 + sha512_s1(n1) + m1;
 }
 
 /*
@@ -747,13 +751,15 @@ static __uint128_t pmull64_full(uint64_t a, uint64_t b) {
 void pmull_helper(uint8_t *rd, uint8_t *rn, uint8_t *rm, uint32_t Q, uint32_t size) {
     if (size == 0) {
         // 8-bit polynomial multiply: 8 pairs of bytes -> 8 halfwords
+        // Vd may alias either input; widening stores overwrite unread bytes.
+        uint8_t source_n[8], source_m[8];
+        memcpy(source_n, rn + (Q ? 8 : 0), sizeof(source_n));
+        memcpy(source_m, rm + (Q ? 8 : 0), sizeof(source_m));
         uint16_t *dst = (uint16_t *)rd;
-        uint8_t *src_n = Q ? &rn[8] : rn;
-        uint8_t *src_m = Q ? &rm[8] : rm;
 
         for (int i = 0; i < 8; i++) {
-            uint16_t a = src_n[i];
-            uint16_t b = src_m[i];
+            uint16_t a = source_n[i];
+            uint16_t b = source_m[i];
             uint16_t result = 0;
             for (int j = 0; j < 8; j++) {
                 if (b & (1 << j)) {

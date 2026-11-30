@@ -1,6 +1,7 @@
 #include "debug.h"
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "kernel/calls.h"
 #include "kernel/errno.h"
 #include "kernel/task.h"
@@ -10,6 +11,7 @@
 #include "fs/path.h"
 #include "fs/dev.h"
 #include "fs/real.h"
+#include "platform/platform.h"
 
 static struct fd *at_fd(fd_t f) {
     if (f == AT_FDCWD_)
@@ -88,6 +90,53 @@ fd_t sys_openat(fd_t at_f, addr_t path_addr, dword_t flags, mode_t_ mode) {
 
 fd_t sys_open(addr_t path_addr, dword_t flags, mode_t_ mode) {
     return sys_openat(AT_FDCWD_, path_addr, flags, mode);
+}
+
+struct open_how_ {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+
+fd_t sys_openat2(fd_t at_f, addr_t path_addr, addr_t how_addr, size_t size) {
+    STRACE("openat2(%d, %#x, %#x, %#zx)", at_f, path_addr, how_addr, size);
+    if (size < sizeof(struct open_how_))
+        return _EINVAL;
+    struct open_how_ how;
+    if (user_read(how_addr, &how, sizeof(how)))
+        return _EFAULT;
+    // Resolve flags are stricter path-walk constraints. Treat unsupported
+    // constraints as EINVAL rather than silently ignoring security semantics.
+    if (how.resolve != 0)
+        return _EINVAL;
+    return sys_openat(at_f, path_addr, (dword_t)how.flags, (mode_t_)how.mode);
+}
+
+dword_t sys_faccessat2(fd_t at_f, addr_t path_addr, mode_t_ mode, dword_t flags) {
+    return sys_faccessat(at_f, path_addr, mode, flags);
+}
+
+#define MFD_CLOEXEC_ 0x0001U
+#define MFD_ALLOW_SEALING_ 0x0002U
+
+int_t sys_memfd_create(addr_t name_addr, uint_t flags) {
+    char name[256];
+    if (name_addr != 0 && user_read_string(name_addr, name, sizeof(name)))
+        return _EFAULT;
+    STRACE("memfd_create(\"%s\", %#x)", name_addr ? name : "", flags);
+    if (flags & ~(MFD_CLOEXEC_ | MFD_ALLOW_SEALING_))
+        return _EINVAL;
+    int host_fd = platform_create_shared_memory_fd(0);
+    if (host_fd < 0)
+        return errno_map();
+    struct fd *fd = adhoc_fd_create(&realfs_fdops);
+    if (fd == NULL) {
+        close(host_fd);
+        return _ENOMEM;
+    }
+    fd->real_fd = host_fd;
+    fd->stat.mode = S_IFREG | 0600;
+    return f_install(fd, (flags & MFD_CLOEXEC_) ? O_CLOEXEC_ : 0);
 }
 
 dword_t sys_readlinkat(fd_t at_f, addr_t path_addr, addr_t buf_addr, dword_t bufsize) {
@@ -254,84 +303,7 @@ dword_t sys_read(fd_t fd_no, addr_t buf_addr, dword_t size) {
     return res;
 }
 
-// Silently drop V8 fatal-abort chatter on stderr. V8 prints the fatal
-// preamble ("# Fatal error...", stack dump) to stderr BEFORE executing
-// BRK #0 — by the time our SIGTRAP handler fires in signal.c, the text
-// is already on the host terminal. Catching the prefixes at sys_write
-// lets us pretend the bytes went through while dropping them.
-//
-// IMPORTANT: Keep the prefix list VERY narrow — these are signatures
-// that essentially only V8's internal abort path emits. Once any ONE
-// is detected in a tgroup, every subsequent stderr write from that
-// tgroup is dropped (see v8_aborting flag). A false positive means
-// the rest of the program's stderr is lost, so we favor missing V8
-// noise over swallowing legitimate user output.
-static bool v8_abort_prefix(const char *buf, size_t size) {
-    if (size == 0) return false;
-    static const char *const prefixes[] = {
-        "# Fatal error in ",              // V8_Fatal preamble
-        "# Check failed:",                // V8 CHECK macro
-        "#FailureMessage Object",         // V8 FailureMessage dump
-        "----- Native stack trace -----", // V8 stack trace banner
-        "----- JavaScript stack trace -----",
-        "Attempt to print stack while printing stack",
-        "<--- Last few GCs --->",          // V8 OOM dump
-        // V8's FATAL() macro prints "FATAL ERROR: <reason>\n". Match on
-        // the specific V8/Node prefixes after "FATAL ERROR: " to avoid
-        // silencing user programs that happen to use the same banner.
-        "FATAL ERROR: v8::",               // e.g. v8::HandleScope::Create...
-        "FATAL ERROR: CALL_AND_RETRY_",    // V8 heap OOM
-        "FATAL ERROR: MarkCompactCollector",
-        "FATAL ERROR: Reached heap limit", // OOM
-        "FATAL ERROR: Scavenger",
-        "FATAL ERROR: NewSpace",
-        // V8 Runtime_Abort prints "abort: <reason>\n" via OS::PrintError.
-        // Known V8 abort reasons from src/runtime/runtime-internal.cc's
-        // GetAbortReason enum. Match only these specific strings so
-        // user programs that happen to print "abort: config not found"
-        // (etc.) aren't silenced.
-        "abort: Invalid bytecode",
-        "abort: Unreachable",
-        "abort: kOperandIsNotAFunction",
-        "abort: kOperandIsNotACallable",
-        "abort: kExpectedFeedbackVector",
-        "abort: kInvalidJumpTableIndex",
-        "abort: kStackFrameTypesMustMatch",
-        "abort: kUnexpectedFunctionKind",
-    };
-    // V8 sometimes coalesces the fatal banner with a leading "#\n" (an
-    // empty comment line) or surrounding preamble into a single write.
-    // Scan the first 256 bytes of the buffer rather than strictly matching
-    // from offset 0 so the multi-line banner is detected on whichever
-    // write carries the signature string.
-    size_t scan = size < 256 ? size : 256;
-    for (size_t i = 0; i < sizeof(prefixes)/sizeof(prefixes[0]); i++) {
-        size_t n = strlen(prefixes[i]);
-        if (scan < n) continue;
-        if (memmem(buf, scan, prefixes[i], n) != NULL)
-            return true;
-    }
-    return false;
-}
-
 static ssize_t sys_write_buf(fd_t fd_no, void *buf, size_t size) {
-    // Filter V8 fatal-abort chatter on stderr (fd 2).
-    // ISH_V8_NO_MUTE=1 bypasses the filter for debugging so we can see
-    // the actual crash output V8/Node writes before aborting.
-    static int mute_disabled = -1;
-    if (mute_disabled < 0)
-        mute_disabled = (getenv("ISH_V8_NO_MUTE") != NULL) ? 1 : 0;
-    if (!mute_disabled && fd_no == 2 && current != NULL && current->group != NULL) {
-        if (current->group->v8_aborting) {
-            // Already in V8 abort mode — silently drop all stderr writes
-            return size;
-        }
-        if (v8_abort_prefix((char *)buf, size)) {
-            current->group->v8_aborting = true;
-            return size;
-        }
-    }
-
     struct fd *fd = f_get(fd_no);
     if (fd == NULL)
         return _EBADF;
@@ -456,24 +428,25 @@ error:
     return res;
 }
 
-dword_t sys_writev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count) {
-    STRACE("writev(%d, %#x, %d)", fd_no, iovec_addr, iovec_count);
+static dword_t read_iovec_to_buf(addr_t iovec_addr, dword_t iovec_count,
+                                  struct iovec_ **iovec_out, char **buf_out,
+                                  size_t *size_out) {
     struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
     if (IS_ERR(iovec))
         return PTR_ERR(iovec);
     size_t io_size = iovec_size(iovec, iovec_count);
-    char *buf = malloc(io_size);
+    char *buf = malloc(io_size ? io_size : 1);
     if (buf == NULL) {
         free(iovec);
         return _ENOMEM;
     }
 
-    ssize_t res = 0;
     size_t offset = 0;
     for (unsigned i = 0; i < iovec_count; i++) {
         if (user_read(iovec[i].base, buf + offset, iovec[i].len)) {
-            res = _EFAULT;
-            goto error;
+            free(buf);
+            free(iovec);
+            return _EFAULT;
         }
 
         size_t print_size = iovec[i].len;
@@ -481,9 +454,23 @@ dword_t sys_writev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count) {
         STRACE(" {\"%.*s\", %u}", print_size, buf + offset, iovec[i].len);
         offset += iovec[i].len;
     }
-    res = sys_write_buf(fd_no, buf, io_size);
 
-error:
+    *iovec_out = iovec;
+    *buf_out = buf;
+    *size_out = io_size;
+    return 0;
+}
+
+dword_t sys_writev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count) {
+    STRACE("writev(%d, %#x, %d)", fd_no, iovec_addr, iovec_count);
+    struct iovec_ *iovec;
+    char *buf;
+    size_t io_size;
+    dword_t err = read_iovec_to_buf(iovec_addr, iovec_count, &iovec, &buf, &io_size);
+    if (err != 0)
+        return err;
+
+    ssize_t res = sys_write_buf(fd_no, buf, io_size);
     free(buf);
     free(iovec);
     return res;
@@ -583,8 +570,10 @@ dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     char *buf = malloc(size+1);
     if (buf == NULL)
         return _ENOMEM;
-    if (user_read(buf_addr, buf, size))
+    if (user_read(buf_addr, buf, size)) {
+        free(buf);
         return _EFAULT;
+    }
     lock(&fd->lock);
     ssize_t res;
     if (fd->ops->pwrite) {
@@ -606,128 +595,127 @@ dword_t sys_pwrite(fd_t f, addr_t buf_addr, dword_t size, off_t_ off) {
     return res;
 }
 
-// preadv/pwritev — ARM64 Linux ABI splits the loff_t offset into pos_l/pos_h
-// registers (5-argument syscall form), consistent with what musl's
-// src/unistd/pwritev.c emits. Combine them back into a 64-bit offset before
-// doing the pread/pwrite loop under fd->lock (like readv/writev).
-dword_t sys_preadv(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
-                   dword_t pos_l, dword_t pos_h) {
-    off_t_ off = ((qword_t)pos_h << 32) | pos_l;
-    STRACE("preadv(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
-    struct fd *fd = f_get(fd_no);
-    if (fd == NULL)
-        return _EBADF;
-    struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
-    if (IS_ERR(iovec))
-        return PTR_ERR(iovec);
-    size_t io_size = iovec_size(iovec, iovec_count);
-    char *buf = malloc(io_size);
-    if (buf == NULL) {
-        free(iovec);
-        return _ENOMEM;
-    }
-
-    lock(&fd->lock);
+static ssize_t fd_pwrite_buf(struct fd *fd, char *buf, size_t size, off_t_ off) {
+    if (fd->ops->pwrite)
+        return fd->ops->pwrite(fd, buf, size, off);
+    if (!fd->ops->lseek || !fd->ops->write)
+        return _ESPIPE;
+    off_t_ saved_off = fd->ops->lseek(fd, 0, LSEEK_CUR);
     ssize_t res;
-    if (fd->ops->pread) {
-        res = fd->ops->pread(fd, buf, io_size, off);
-    } else if (fd->ops->lseek && fd->ops->read) {
-        off_t_ saved_off = fd->ops->lseek(fd, 0, LSEEK_CUR);
-        if ((res = fd->ops->lseek(fd, off, LSEEK_SET)) >= 0) {
-            res = fd->ops->read(fd, buf, io_size);
-            off_t_ lseek_res = fd->ops->lseek(fd, saved_off, LSEEK_SET);
-            assert(lseek_res >= 0);
-        }
-    } else {
-        res = _ESPIPE;
+    if ((res = fd->ops->lseek(fd, off, LSEEK_SET)) >= 0) {
+        res = fd->ops->write(fd, buf, size);
+        off_t_ lseek_res = fd->ops->lseek(fd, saved_off, LSEEK_SET);
+        assert(lseek_res >= 0);
     }
-    unlock(&fd->lock);
-    if (res < 0)
-        goto error;
-
-    size_t offset = 0;
-    size_t remaining = res;
-    for (unsigned i = 0; i < iovec_count && remaining > 0; i++) {
-        size_t chunk = iovec[i].len < remaining ? iovec[i].len : remaining;
-        if (user_write(iovec[i].base, buf + offset, chunk)) {
-            res = _EFAULT;
-            goto error;
-        }
-        offset += chunk;
-        remaining -= chunk;
-    }
-
-error:
-    free(buf);
-    free(iovec);
     return res;
 }
 
-dword_t sys_pwritev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
-                    dword_t pos_l, dword_t pos_h) {
-    off_t_ off = ((qword_t)pos_h << 32) | pos_l;
+static ssize_t fd_pread_buf(struct fd *fd, char *buf, size_t size, off_t_ off) {
+    if (fd->ops->pread)
+        return fd->ops->pread(fd, buf, size, off);
+    if (!fd->ops->lseek || !fd->ops->read)
+        return _ESPIPE;
+    off_t_ saved_off = fd->ops->lseek(fd, 0, LSEEK_CUR);
+    ssize_t res;
+    if ((res = fd->ops->lseek(fd, off, LSEEK_SET)) >= 0) {
+        res = fd->ops->read(fd, buf, size);
+        off_t_ lseek_res = fd->ops->lseek(fd, saved_off, LSEEK_SET);
+        assert(lseek_res >= 0);
+    }
+    return res;
+}
+
+dword_t sys_pwritev(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count, off_t_ off) {
     STRACE("pwritev(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
     struct fd *fd = f_get(fd_no);
     if (fd == NULL)
         return _EBADF;
-    struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
-    if (IS_ERR(iovec))
-        return PTR_ERR(iovec);
-    size_t io_size = iovec_size(iovec, iovec_count);
-    char *buf = malloc(io_size);
-    if (buf == NULL) {
-        free(iovec);
-        return _ENOMEM;
-    }
 
-    ssize_t res = 0;
-    size_t offset = 0;
-    for (unsigned i = 0; i < iovec_count; i++) {
-        if (user_read(iovec[i].base, buf + offset, iovec[i].len)) {
-            res = _EFAULT;
-            goto error;
-        }
-        offset += iovec[i].len;
-    }
+    struct iovec_ *iovec;
+    char *buf;
+    size_t io_size;
+    dword_t err = read_iovec_to_buf(iovec_addr, iovec_count, &iovec, &buf, &io_size);
+    if (err != 0)
+        return err;
 
     lock(&fd->lock);
-    if (fd->ops->pwrite) {
-        res = fd->ops->pwrite(fd, buf, io_size, off);
-    } else if (fd->ops->lseek && fd->ops->write) {
-        off_t_ saved_off = fd->ops->lseek(fd, 0, LSEEK_CUR);
-        if ((res = fd->ops->lseek(fd, off, LSEEK_SET)) >= 0) {
-            res = fd->ops->write(fd, buf, io_size);
-            off_t_ lseek_res = fd->ops->lseek(fd, saved_off, LSEEK_SET);
-            assert(lseek_res >= 0);
-        }
-    } else {
-        res = _ESPIPE;
-    }
+    ssize_t res = fd_pwrite_buf(fd, buf, io_size, off);
     unlock(&fd->lock);
 
-error:
     free(buf);
     free(iovec);
     return res;
 }
 
-// preadv2/pwritev2 — preadv/pwritev plus a per-call flags word. pos == -1
-// means "use the current file position" (stream form: same as readv/writev).
-// Bun reads tty/pipe stdin through preadv2(fd, iov, n, -1, 0) and treats a
-// raw ENOSYS as a dead stream — it tears down stdin and Claude Code's UI
-// stops seeing keys — so these must exist even though the flags they add are
-// mostly hints for us.
+// preadv2/pwritev2 (OpenMinis 17aa7f3a): preadv/pwritev plus a per-call
+// flags word, the 6th argument (x4 carries the high half of the offset in
+// the generic ABI and is ignored on 64-bit). pos == -1 means "use the current
+// file position" (same as readv/writev). Bun reads tty/pipe stdin through
+// preadv2(fd, iov, n, -1, 0) and treats ENOSYS/EOPNOTSUPP as a dead stream.
 #define RWF_HIPRI_  0x1
 #define RWF_DSYNC_  0x2
 #define RWF_SYNC_   0x4
 #define RWF_NOWAIT_ 0x8
 #define RWF_APPEND_ 0x10
+#define RWF_SUPPORTED_ (RWF_HIPRI_ | RWF_DSYNC_ | RWF_SYNC_ | RWF_NOWAIT_ | RWF_APPEND_)
 
-dword_t sys_preadv2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
-                    dword_t pos_l, dword_t pos_h, dword_t flags) {
-    off_t_ off = ((qword_t)pos_h << 32) | pos_l;
+dword_t sys_pwritev2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count, off_t_ off,
+        dword_t UNUSED(pos_h), dword_t flags) {
+    STRACE("pwritev2(%d, %#x, %d, %lld, %#x)", fd_no, iovec_addr, iovec_count, (long long)off, flags);
+    if (flags & ~RWF_SUPPORTED_)
+        return _EOPNOTSUPP;
+    // DSYNC/SYNC/HIPRI are best-effort hints here. APPEND with an explicit
+    // offset changes semantics, so refuse it rather than silently mis-write.
+    if ((flags & RWF_APPEND_) && off != -1)
+        return _EOPNOTSUPP;
+    if (off == -1)
+        return sys_writev(fd_no, iovec_addr, iovec_count);
+    return sys_pwritev(fd_no, iovec_addr, iovec_count, off);
+}
+
+dword_t sys_preadv(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count, off_t_ off) {
+    STRACE("preadv(%d, %#x, %d, %lld)", fd_no, iovec_addr, iovec_count, (long long)off);
+    struct fd *fd = f_get(fd_no);
+    if (fd == NULL)
+        return _EBADF;
+
+    struct iovec_ *iovec = read_iovec(iovec_addr, iovec_count);
+    if (IS_ERR(iovec))
+        return PTR_ERR(iovec);
+    size_t io_size = iovec_size(iovec, iovec_count);
+    char *buf = malloc(io_size ? io_size : 1);
+    if (buf == NULL) {
+        free(iovec);
+        return _ENOMEM;
+    }
+
+    lock(&fd->lock);
+    ssize_t res = fd_pread_buf(fd, buf, io_size, off);
+    unlock(&fd->lock);
+    if (res < 0)
+        goto out;
+
+    size_t offset = 0;
+    for (unsigned i = 0; i < iovec_count && offset < (size_t)res; i++) {
+        size_t chunk = iovec[i].len;
+        if (chunk > (size_t)res - offset)
+            chunk = (size_t)res - offset;
+        if (user_write(iovec[i].base, buf + offset, chunk)) {
+            res = _EFAULT;
+            goto out;
+        }
+        offset += chunk;
+    }
+out:
+    free(buf);
+    free(iovec);
+    return res;
+}
+
+dword_t sys_preadv2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count, off_t_ off,
+        dword_t UNUSED(pos_h), dword_t flags) {
     STRACE("preadv2(%d, %#x, %d, %lld, %#x)", fd_no, iovec_addr, iovec_count, (long long)off, flags);
-    if (flags & ~(RWF_HIPRI_|RWF_NOWAIT_))
+    if (flags & ~(RWF_HIPRI_ | RWF_NOWAIT_))
         return _EOPNOTSUPP;
     if (flags & RWF_NOWAIT_) {
         // Don't block: if no data is ready right now, fail with EAGAIN the
@@ -740,21 +728,84 @@ dword_t sys_preadv2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
     }
     if (off == -1)
         return sys_readv(fd_no, iovec_addr, iovec_count);
-    return sys_preadv(fd_no, iovec_addr, iovec_count, pos_l, pos_h);
+    return sys_preadv(fd_no, iovec_addr, iovec_count, off);
 }
 
-dword_t sys_pwritev2(fd_t fd_no, addr_t iovec_addr, dword_t iovec_count,
-                     dword_t pos_l, dword_t pos_h, dword_t flags) {
-    off_t_ off = ((qword_t)pos_h << 32) | pos_l;
-    STRACE("pwritev2(%d, %#x, %d, %lld, %#x)", fd_no, iovec_addr, iovec_count, (long long)off, flags);
-    // DSYNC/SYNC are stronger durability than we provide anywhere else and
-    // HIPRI is a hint; treat them all as best-effort. APPEND with an explicit
-    // offset changes semantics, so refuse it rather than silently mis-write.
-    if ((flags & RWF_APPEND_) && off != -1)
-        return _EOPNOTSUPP;
-    if (off == -1)
-        return sys_writev(fd_no, iovec_addr, iovec_count);
-    return sys_pwritev(fd_no, iovec_addr, iovec_count, pos_l, pos_h);
+static ssize_t process_vm_copy(pid_t_ pid, addr_t local_iov_addr, dword_t local_iovcnt,
+                               addr_t remote_iov_addr, dword_t remote_iovcnt,
+                               dword_t flags, bool write_remote) {
+    if (flags != 0)
+        return _EINVAL;
+    struct iovec_ *local = read_iovec(local_iov_addr, local_iovcnt);
+    if (IS_ERR(local))
+        return PTR_ERR(local);
+    struct iovec_ *remote = read_iovec(remote_iov_addr, remote_iovcnt);
+    if (IS_ERR(remote)) {
+        free(local);
+        return PTR_ERR(remote);
+    }
+
+    lock(&pids_lock);
+    struct task *task = pid_get_task(pid);
+    unlock(&pids_lock);
+    if (task == NULL) {
+        free(local);
+        free(remote);
+        return _ESRCH;
+    }
+    if (!superuser() && current->euid != task->uid && current->uid != task->uid) {
+        free(local);
+        free(remote);
+        return _EPERM;
+    }
+
+    char buf[4096];
+    size_t li = 0, ri = 0, lo = 0, ro = 0;
+    ssize_t done = 0;
+    while (li < local_iovcnt && ri < remote_iovcnt) {
+        size_t lrem = local[li].len - lo;
+        size_t rrem = remote[ri].len - ro;
+        size_t chunk = lrem < rrem ? lrem : rrem;
+        if (chunk > sizeof(buf))
+            chunk = sizeof(buf);
+        if (chunk == 0) {
+            if (lrem == 0) { li++; lo = 0; }
+            if (rrem == 0) { ri++; ro = 0; }
+            continue;
+        }
+        if (write_remote) {
+            if (user_read(local[li].base + lo, buf, chunk))
+                break;
+            if (user_write_task(task, remote[ri].base + ro, buf, chunk))
+                break;
+        } else {
+            if (user_read_task(task, remote[ri].base + ro, buf, chunk))
+                break;
+            if (user_write(local[li].base + lo, buf, chunk))
+                break;
+        }
+        done += chunk;
+        lo += chunk;
+        ro += chunk;
+        if (lo == local[li].len) { li++; lo = 0; }
+        if (ro == remote[ri].len) { ri++; ro = 0; }
+    }
+
+    free(local);
+    free(remote);
+    return done > 0 ? done : _EFAULT;
+}
+
+ssize_t sys_process_vm_readv(pid_t_ pid, addr_t local_iov_addr, dword_t local_iovcnt,
+                             addr_t remote_iov_addr, dword_t remote_iovcnt, dword_t flags) {
+    STRACE("process_vm_readv(%d, %#x, %d, %#x, %d, %#x)", pid, local_iov_addr, local_iovcnt, remote_iov_addr, remote_iovcnt, flags);
+    return process_vm_copy(pid, local_iov_addr, local_iovcnt, remote_iov_addr, remote_iovcnt, flags, false);
+}
+
+ssize_t sys_process_vm_writev(pid_t_ pid, addr_t local_iov_addr, dword_t local_iovcnt,
+                              addr_t remote_iov_addr, dword_t remote_iovcnt, dword_t flags) {
+    STRACE("process_vm_writev(%d, %#x, %d, %#x, %d, %#x)", pid, local_iov_addr, local_iovcnt, remote_iov_addr, remote_iovcnt, flags);
+    return process_vm_copy(pid, local_iov_addr, local_iovcnt, remote_iov_addr, remote_iovcnt, flags, true);
 }
 
 static int fd_ioctl(struct fd *fd, dword_t cmd, addr_t arg) {
@@ -1138,16 +1189,34 @@ dword_t sys_fchmod(fd_t f, dword_t mode) {
     return generic_fsetattr(fd, make_attr(mode, mode));
 }
 
-dword_t sys_fchmodat(fd_t at_f, addr_t path_addr, dword_t mode) {
+static dword_t do_fchmodat(fd_t at_f, addr_t path_addr, dword_t mode, dword_t flags) {
     char path[MAX_PATH];
     if (user_read_string(path_addr, path, sizeof(path)))
         return _EFAULT;
-    STRACE("fchmodat(%d, \"%s\", %o)", at_f, path, mode);
+    STRACE("fchmodat(%d, \"%s\", %o, %#x)", at_f, path, mode, flags);
+    if (flags & ~(AT_SYMLINK_NOFOLLOW_ | AT_EMPTY_PATH_))
+        return _EINVAL;
+    mode &= ~S_IFMT;
+    if ((flags & AT_EMPTY_PATH_) && path[0] == '\0') {
+        if (at_f == AT_FDCWD_)
+            return generic_setattrat(AT_PWD, ".", make_attr(mode, mode), true);
+        struct fd *fd = f_get(at_f);
+        if (fd == NULL)
+            return _EBADF;
+        return generic_fsetattr(fd, make_attr(mode, mode));
+    }
     struct fd *at = at_fd(at_f);
     if (at == NULL)
         return _EBADF;
-    mode &= ~S_IFMT;
-    return generic_setattrat(at, path, make_attr(mode, mode), true);
+    return generic_setattrat(at, path, make_attr(mode, mode), !(flags & AT_SYMLINK_NOFOLLOW_));
+}
+
+dword_t sys_fchmodat(fd_t at_f, addr_t path_addr, dword_t mode) {
+    return do_fchmodat(at_f, path_addr, mode, 0);
+}
+
+dword_t sys_fchmodat2(fd_t at_f, addr_t path_addr, dword_t mode, dword_t flags) {
+    return do_fchmodat(at_f, path_addr, mode, flags);
 }
 
 dword_t sys_chmod(addr_t path_addr, dword_t mode) {
@@ -1210,7 +1279,6 @@ dword_t sys_lchown(addr_t path_addr, uid_t_ owner, uid_t_ group) {
     return sys_fchownat(AT_FDCWD_, path_addr, owner, group, AT_SYMLINK_NOFOLLOW_);
 }
 
-#ifdef GUEST_ARM64
 // ARM64: 64-bit values passed in single registers
 dword_t sys_truncate64(addr_t path_addr, off_t_ size) {
     STRACE("truncate64(%#x, %lld [0x%llx])", path_addr, (long long)size, (unsigned long long)size);
@@ -1240,39 +1308,6 @@ dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), off_t_ offset, off_t_ len) {
         return generic_fsetattr(fd, make_attr(size, offset + len));
     return 0;
 }
-#else
-// x86: 64-bit values split across two 32-bit registers
-dword_t sys_truncate64(addr_t path_addr, dword_t size_low, dword_t size_high) {
-    off_t_ size = ((qword_t) size_high << 32) | size_low;
-    char path[MAX_PATH];
-    if (user_read_string(path_addr, path, sizeof(path)))
-        return _EFAULT;
-    return generic_setattrat(NULL, path, make_attr(size, size), true);
-}
-
-dword_t sys_ftruncate64(fd_t f, dword_t size_low, dword_t size_high) {
-    off_t_ size = ((qword_t) size_high << 32) | size_low;
-    struct fd *fd = f_get(f);
-    if (fd == NULL)
-        return _EBADF;
-    return generic_fsetattr(fd, make_attr(size, size));
-}
-
-dword_t sys_fallocate(fd_t f, dword_t UNUSED(mode), dword_t offset_low, dword_t offset_high, dword_t len_low, dword_t len_high) {
-    off_t_ offset = ((qword_t) offset_high << 32) | offset_low;
-    off_t_ len = ((qword_t) len_high << 32) | len_low;
-    struct fd *fd = f_get(f);
-    if (fd == NULL)
-        return _EBADF;
-    struct statbuf statbuf;
-    int err = fd->mount->fs->fstat(fd, &statbuf);
-    if (err < 0)
-        return err;
-    if ((uint64_t) offset + (uint64_t) len > statbuf.size)
-        return generic_fsetattr(fd, make_attr(size, offset + len));
-    return 0;
-}
-#endif
 
 dword_t sys_mkdirat(fd_t at_f, addr_t path_addr, mode_t_ mode) {
     char path[MAX_PATH];
@@ -1471,7 +1506,6 @@ dword_t sys_xattr_stub(addr_t UNUSED(path_addr), addr_t UNUSED(name_addr),
     return _ENOTSUP;
 }
 
-#ifdef GUEST_ARM64
 // ARM64: posix_fadvise64 (syscall 223)
 // Advises the kernel about file access patterns.
 // Since we don't do kernel I/O optimization, we can safely ignore these hints.
@@ -1509,19 +1543,3 @@ dword_t sys_mincore(addr_t addr, dword_t length, addr_t vec_addr) {
 
     return 0;  // Success
 }
-#else
-// x86: fadvise64 has different signature/calling convention
-dword_t sys_fadvise64(fd_t f, dword_t offset_low, dword_t offset_high,
-                      dword_t len_low, dword_t len_high, dword_t advice) {
-    uint64_t offset = ((uint64_t)offset_high << 32) | offset_low;
-    uint64_t len = ((uint64_t)len_high << 32) | len_low;
-
-    STRACE("fadvise64(%d, %llu, %llu, %d)", f, offset, len, advice);
-
-    struct fd *fd = f_get(f);
-    if (fd == NULL)
-        return _EBADF;
-
-    return 0;  // Success
-}
-#endif

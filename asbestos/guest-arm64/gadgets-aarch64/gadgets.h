@@ -47,7 +47,7 @@
  *   a combination of in-memory storage and cached hot registers.
  */
 
-// CPU state pointer (always in x1 for consistency with x86 guest)
+// CPU state pointer (always in x1 for ARM64 guest gadgets)
 _cpu    .req x1
 _tlb    .req x2
 
@@ -133,8 +133,8 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
     .ifc \type,write
         str x8, [_tlb, #(-TLB_entries+TLB_dirty_page)]
     .endif
-    // A stale TLB (another thread changed the mappings, tlb->stale is
-    // TLB_STALE) then matches no entry and every access takes the miss path.
+
+    // Stale TLBs match no 48-bit guest page, forcing the miss path.
     ldr x10, [_tlb, #(-TLB_entries+TLB_stale)]
     orr x8, x8, x10
 
@@ -178,10 +178,10 @@ segfault_\type\()_\id :
         mov w9, #1
         strb w9, [_cpu, #CPU_segfault_was_write]
     .endif
-    // Store current block's guest address as PC for better crash reporting
-    // _pc points to current position in code stream
-    // Block header (fiber_block) is at _pc - FIBER_BLOCK_code (approximately)
-    // But _pc varies, so store LOCAL_value with _pc for debugging
+    // Retry the faulting guest memory instruction, not the containing block
+    // start. Earlier gadgets in the block may already have mutated registers.
+    ldr x8, [_cpu, #LOCAL_jit_saved_pc]
+    str x8, [_cpu, #CPU_pc]
     str _pc, [_cpu, #LOCAL_value]
     mov w0, #INT_GPF
     b fiber_exit

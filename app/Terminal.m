@@ -11,7 +11,6 @@
 #include "LinuxInterop.h"
 #include "fs/devices.h"
 #include "fs/tty.h"
-#include "fs/devices.h"
 
 extern struct tty_driver ios_pty_driver;
 
@@ -36,9 +35,10 @@ typedef struct linux_tty *tty_t;
 @property (nonatomic) BOOL outputInProgress;
 
 @property DelayedUITask *refreshTask;
-@property DelayedUITask *scrollToBottomTask;
-
 @property BOOL applicationCursor;
+@property (nonatomic) NSUInteger windowSizeRequestID;
+@property (nonatomic) int lastWindowCols;
+@property (nonatomic) int lastWindowRows;
 
 @property NSNumber *terminalsKey;
 @property NSUUID *uuid;
@@ -81,7 +81,6 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
         if (self = [super init]) {
             self.pendingData = [[NSMutableData alloc] initWithCapacity:BUF_SIZE];
             self.refreshTask = [[DelayedUITask alloc] initWithTarget:self action:@selector(refresh)];
-            self.scrollToBottomTask = [[DelayedUITask alloc] initWithTarget:self action:@selector(scrollToBottom)];
 #if !ISH_LINUX
             lock_init(&_dataLock);
             cond_init(&_dataConsumed);
@@ -98,6 +97,24 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 - (WKWebView *)webView {
     if (_webView == nil) {
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+        NSString *bootstrapStyleJSON = [self bootstrapStyleJSONForNewWebView];
+        NSString *bootstrapStyleScript = [NSString stringWithFormat:
+            @"(() => {"
+             "const style = %@;"
+             "window.__terminalInitialStyle = style;"
+             "const apply = () => {"
+                "const root = document.documentElement;"
+                "if (!root) return;"
+                "if (style.backgroundColor) root.style.setProperty('--terminal-background', style.backgroundColor);"
+                "if (style.foregroundColor) root.style.setProperty('--terminal-foreground', style.foregroundColor);"
+             "};"
+             "apply();"
+             "document.addEventListener('DOMContentLoaded', apply, {once: true});"
+            "})();", bootstrapStyleJSON];
+        WKUserScript *bootstrapStyleUserScript = [[WKUserScript alloc] initWithSource:bootstrapStyleScript
+                                                                        injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                     forMainFrameOnly:YES];
+        [config.userContentController addUserScript:bootstrapStyleUserScript];
         [config.userContentController addScriptMessageHandler:self name:@"load"];
         [config.userContentController addScriptMessageHandler:self name:@"log"];
         [config.userContentController addScriptMessageHandler:self name:@"sendInput"];
@@ -108,11 +125,41 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
         _webView = [[CustomWebView alloc] initWithFrame:webviewSize configuration:config];
         if (@available(macOS 13.3, iOS 16.4, tvOS 16.4, *))
             _webView.inspectable = YES;
+        _webView.layer.drawsAsynchronously = YES;
         _webView.scrollView.scrollEnabled = NO;
+#if USE_XTERM_RENDERER
+        NSURL *xtermHtmlFile = [NSBundle.mainBundle URLForResource:@"xterm-term" withExtension:@"html"];
+#else
         NSURL *xtermHtmlFile = [NSBundle.mainBundle URLForResource:@"term" withExtension:@"html"];
-        [_webView loadFileURL:xtermHtmlFile allowingReadAccessToURL:xtermHtmlFile];
+#endif
+        // Give WebKit access to the containing bundle directory so the
+        // terminal frontend can load adjacent classic scripts and assets.
+        [_webView loadFileURL:xtermHtmlFile allowingReadAccessToURL:xtermHtmlFile.URLByDeletingLastPathComponent];
     }
     return _webView;
+}
+
+- (NSString *)bootstrapStyleJSONForNewWebView {
+    if (self.bootstrapStyleJSON.length > 0)
+        return self.bootstrapStyleJSON;
+
+    UserPreferences *prefs = UserPreferences.shared;
+    Palette *palette = prefs.palette;
+    NSMutableDictionary<NSString *, id> *themeInfo = [@{
+        @"fontFamily": prefs.fontFamily,
+        @"fontSize": prefs.fontSize,
+        @"foregroundColor": palette.foregroundColor,
+        @"backgroundColor": palette.backgroundColor,
+        @"cursorColor": palette.cursorColor ?: palette.foregroundColor,
+        @"blinkCursor": @(prefs.blinkCursor),
+        @"cursorShape": prefs.htermCursorShape,
+    } mutableCopy];
+    if (palette.colorPaletteOverrides)
+        themeInfo[@"colorPaletteOverrides"] = palette.colorPaletteOverrides;
+
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:themeInfo options:0 error:nil];
+    NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    return json ?: @"{}";
 }
 
 #if !ISH_LINUX
@@ -127,6 +174,9 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 - (void)setTty:(tty_t)tty {
     @synchronized (self) {
         _tty = tty;
+        _lastWindowCols = 0;
+        _lastWindowRows = 0;
+        _windowSizeRequestID++;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         [self syncWindowSize];
@@ -135,6 +185,7 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
     if ([message.name isEqualToString:@"load"]) {
+        NSLog(@"terminal frontend loaded");
         self.loaded = YES;
         [self.refreshTask schedule];
         // make sure this setting works if it's set before loading
@@ -142,28 +193,60 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
     } else if ([message.name isEqualToString:@"log"]) {
         NSLog(@"%@", message.body);
     } else if ([message.name isEqualToString:@"sendInput"]) {
+        if (![message.body isKindOfClass:NSString.class])
+            return;
         NSData *data = [message.body dataUsingEncoding:NSUTF8StringEncoding];
+        if (data == nil)
+            return;
         [self sendInput:data];
     } else if ([message.name isEqualToString:@"resize"]) {
         [self syncWindowSize];
     } else if ([message.name isEqualToString:@"propUpdate"]) {
-        [self setValue:message.body[1] forKey:message.body[0]];
+        if (![message.body isKindOfClass:NSArray.class])
+            return;
+        NSArray *body = message.body;
+        if (body.count != 2 || ![body[0] isKindOfClass:NSString.class])
+            return;
+        NSString *property = body[0];
+        if ([property isEqualToString:@"applicationCursor"] && [body[1] isKindOfClass:NSNumber.class])
+            self.applicationCursor = [body[1] boolValue];
     }
 }
 
 - (void)syncWindowSize {
+    NSUInteger requestID;
+    @synchronized (self) {
+        requestID = ++_windowSizeRequestID;
+    }
     [self.webView evaluateJavaScript:@"exports.getSize()" completionHandler:^(NSArray<NSNumber *> *dimensions, NSError *error) {
+        if (error != nil || ![dimensions isKindOfClass:NSArray.class] || dimensions.count < 2 ||
+            ![dimensions[0] isKindOfClass:NSNumber.class] || ![dimensions[1] isKindOfClass:NSNumber.class])
+            return;
         int cols = dimensions[0].intValue;
         int rows = dimensions[1].intValue;
-        if (self.tty == NULL)
-            return;
+        tty_t tty;
+        @synchronized (self) {
+            if (requestID != self->_windowSizeRequestID)
+                return;
+            tty = self->_tty;
+            if (cols <= 0 || rows <= 0 || tty == NULL)
+                return;
+            if (cols == self->_lastWindowCols && rows == self->_lastWindowRows)
+                return;
+            self->_lastWindowCols = cols;
+            self->_lastWindowRows = rows;
+        }
 #if !ISH_LINUX
-        lock(&self.tty->lock);
-        tty_set_winsize(self.tty, (struct winsize_) {.col = cols, .row = rows});
-        unlock(&self.tty->lock);
+        lock(&tty->lock);
+        tty_set_winsize(tty, (struct winsize_) {.col = cols, .row = rows});
+        unlock(&tty->lock);
 #else
         async_do_in_workqueue(^{
-            self->_tty->ops->resize(self->_tty, cols, rows);
+            @synchronized (self) {
+                if (self->_tty != tty)
+                    return;
+                tty->ops->resize(tty, cols, rows);
+            }
         });
 #endif
     }];
@@ -171,7 +254,7 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 
 - (void)setEnableVoiceOverAnnounce:(BOOL)enableVoiceOverAnnounce {
     _enableVoiceOverAnnounce = enableVoiceOverAnnounce;
-    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"term.setAccessibilityEnabled(%@)",
+    [self.webView evaluateJavaScript:[NSString stringWithFormat:@"exports.setAccessibilityEnabled(%@)",
                                       enableVoiceOverAnnounce ? @"true" : @"false"]
                    completionHandler:nil];
 }
@@ -213,22 +296,24 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 #endif
 
 - (void)sendInput:(NSData *)input {
-    if (self.tty == NULL)
+    tty_t tty;
+    @synchronized (self) {
+        tty = self->_tty;
+    }
+    if (tty == NULL || input == nil)
         return;
 #if !ISH_LINUX
-    tty_input(self.tty, input.bytes, input.length, 0);
+    tty_input(tty, input.bytes, input.length, 0);
 #else
     async_do_in_workqueue(^{
         NSData *inputRef = input;
-        self.tty->ops->send_input(self.tty, inputRef.bytes, inputRef.length);
+        @synchronized (self) {
+            if (self->_tty != tty)
+                return;
+            tty->ops->send_input(tty, inputRef.bytes, inputRef.length);
+        }
     });
 #endif
-    [self.webView evaluateJavaScript:@"exports.setUserGesture()" completionHandler:nil];
-    [self.scrollToBottomTask schedule];
-}
-
-- (void)scrollToBottom {
-    [self.webView evaluateJavaScript:@"exports.scrollToBottom()" completionHandler:nil];
 }
 
 - (NSString *)arrow:(char)direction {
@@ -242,11 +327,14 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 #if !ISH_LINUX
     lock(&_dataLock);
     if (_outputInProgress) {
-        [self.refreshTask schedule];
         unlock(&_dataLock);
         return;
     }
     NSData *data = _pendingData;
+    if (data.length == 0) {
+        unlock(&_dataLock);
+        return;
+    }
     _pendingData = [[NSMutableData alloc] initWithCapacity:BUF_SIZE];
     _outputInProgress = YES;
     notify(&self->_dataConsumed);
@@ -254,37 +342,44 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
 #else
     NSData *data;
     @synchronized (self) {
-        if (_outputInProgress) {
-            [self.refreshTask schedule];
+        if (_outputInProgress)
             return;
-        }
         data = _pendingData;
+        if (data.length == 0)
+            return;
         _pendingData = [[NSMutableData alloc] initWithCapacity:BUF_SIZE];
         _outputInProgress = YES;
-        if (self->_tty)
+        tty_t tty = self->_tty;
+        if (tty != NULL)
             async_do_in_irq(^{
-                self->_tty->ops->can_output(self->_tty);
+                @synchronized (self) {
+                    if (self->_tty != tty)
+                        return;
+                    tty->ops->can_output(tty);
+                }
             });
     }
 #endif
 
     NSString *dataString = [[NSString alloc] initWithBytes:data.bytes length:data.length encoding:NSISOLatin1StringEncoding];
-    // escape for javascript. only have to worry about the first 256 codepoints, because of the latin-1 encoding.
-    dataString = [dataString stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
-    dataString = [dataString stringByReplacingOccurrencesOfString:@"\r" withString:@"\\r"];
-    dataString = [dataString stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
-    dataString = [dataString stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-    NSString *jsToEvaluate = [NSString stringWithFormat:@"exports.write(\"%@\")", dataString];
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[dataString ?: @""] options:0 error:nil];
+    NSString *jsonArgs = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    NSString *jsToEvaluate = [NSString stringWithFormat:@"exports.write.apply(null, %@)", jsonArgs ?: @"[\"\"]"];
     [self.webView evaluateJavaScript:jsToEvaluate completionHandler:^(id result, NSError *error) {
+        BOOL needsRefresh = NO;
 #if !ISH_LINUX
         lock(&self->_dataLock);
         self->_outputInProgress = NO;
+        needsRefresh = self->_pendingData.length > 0;
         unlock(&self->_dataLock);
 #else
         @synchronized (self) {
             self->_outputInProgress = NO;
+            needsRefresh = self->_pendingData.length > 0;
         }
 #endif
+        if (needsRefresh)
+            [self.refreshTask schedule];
         if (error != nil) {
             NSLog(@"error sending bytes to the terminal: %@", error);
             return;

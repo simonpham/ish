@@ -4,34 +4,50 @@
 #include "kernel/memory.h"
 #include "kernel/fs.h"
 #include "util/sync.h"
+#include "asbestos/frame.h"
 
 void tlb_refresh(struct tlb *tlb, struct mmu *mmu) {
-    if (tlb->mmu == mmu && tlb->mem_changes == mmu->changes)
+    uint64_t gen = __atomic_load_n(&mmu->changes, __ATOMIC_SEQ_CST);
+    if (tlb->mmu == mmu && tlb->mem_changes == gen)
         return;
-    if (tlb->mmu != mmu) {
-        // Address space changed (execve); block cache and ret_cache are invalid
+
+    bool mmu_changed = (tlb->mmu != mmu);
+    bool mappings_changed = (tlb->mmu == mmu && tlb->mem_changes != gen);
+
+    if (mmu_changed || mappings_changed) {
+        // The persistent threaded-code caches contain host pointers into guest-code
+        // fiber blocks. They must be dropped whenever mappings change, not just
+        // when the mmu pointer itself changes, because execve/remap paths can keep
+        // the same mmu object while replacing the underlying mappings.
         memset(tlb->block_cache, 0, sizeof(tlb->block_cache));
         tlb->block_cache_gen = 0;
+
         if (tlb->frame != NULL) {
-            free(tlb->frame);
-            tlb->frame = NULL;
+            if (mmu_changed) {
+                free(tlb->frame);
+                tlb->frame = NULL;
+            } else {
+                memset(tlb->frame->ret_cache, 0, sizeof(tlb->frame->ret_cache));
+                tlb->frame->last_block = NULL;
+            }
         }
     }
+
     tlb->mmu = mmu;
     tlb->dirty_page = TLB_PAGE_EMPTY;
-    tlb->mem_changes = mmu->changes;
+    tlb->mem_changes = gen;
     tlb_flush(tlb);
 }
 
 #ifdef GUEST_ARM64
 void tlb_attach(struct tlb *tlb, struct mmu *mmu) {
+    assert(tlb->attached == NULL);
     lock(&mmu->tlbs_lock);
     list_add(&mmu->tlbs, &tlb->tlbs_link);
-    unlock(&mmu->tlbs_lock);
     tlb->attached = mmu;
-    // Cleared before the caller compares mmu->changes (tlb_refresh()): a
-    // change that compare misses comes after the list_add, so it marks this
-    // TLB stale again.
+    unlock(&mmu->tlbs_lock);
+    // Clear before tlb_refresh reads changes: any change that read misses
+    // must subsequently mark this already-listed TLB stale again.
     __atomic_store_n(&tlb->stale, 0, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
@@ -42,12 +58,10 @@ void tlb_detach(struct tlb *tlb) {
         return;
     lock(&mmu->tlbs_lock);
     list_remove(&tlb->tlbs_link);
-    unlock(&mmu->tlbs_lock);
     tlb->attached = NULL;
+    unlock(&mmu->tlbs_lock);
 }
 
-// After mmu->changes moved: the threads running in this address space may
-// hold entries for the old mappings.
 void mmu_tlbs_stale(struct mmu *mmu) {
     lock(&mmu->tlbs_lock);
     struct tlb *tlb;
@@ -58,12 +72,15 @@ void mmu_tlbs_stale(struct mmu *mmu) {
 #endif
 
 void tlb_flush(struct tlb *tlb) {
-    tlb->mem_changes = tlb->mmu->changes;
+    tlb->mem_changes = __atomic_load_n(&tlb->mmu->changes, __ATOMIC_SEQ_CST);
     for (unsigned i = 0; i < TLB_SIZE; i++)
-        tlb->entries[i] = (struct tlb_entry) {.page = TLB_PAGE_EMPTY, .page_if_writable = TLB_PAGE_EMPTY};
+        tlb->entries[i] = (struct tlb_entry) {.page = 1, .page_if_writable = 1};
 }
 
 void tlb_free(struct tlb *tlb) {
+#ifdef GUEST_ARM64
+    tlb_detach(tlb);
+#endif
     if (tlb->frame != NULL)
         free(tlb->frame);
     free(tlb);
@@ -97,6 +114,25 @@ bool __tlb_write_cross_page(struct tlb *tlb, addr_t addr, const char *value, uns
     return true;
 }
 
+bool __tlb_zero(struct tlb *tlb, addr_t addr, unsigned size) {
+    char *ptr1 = __tlb_write_ptr(tlb, addr);
+    if (ptr1 == NULL)
+        return false;
+
+    size_t part1 = PAGE_SIZE - PGOFFSET(addr);
+    if (part1 >= size) {
+        memset(ptr1, 0, size);
+        return true;
+    }
+
+    char *ptr2 = __tlb_write_ptr(tlb, (PAGE(addr) + 1) << PAGE_BITS);
+    if (ptr2 == NULL)
+        return false;
+    memset(ptr1, 0, part1);
+    memset(ptr2, 0, size - part1);
+    return true;
+}
+
 __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
     // Seqlock-style translate: snapshot mmu->changes BEFORE translating, then
     // verify it did not advance across the translation. If it did, another
@@ -110,13 +146,12 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
     // A write miss on a CoW page performs the copy inside mmu_translate, which
     // itself bumps mmu->changes; the retry then sees a stable generation once
     // the page is resolved. Bound the loop so a thread continuously remapping
-    // can't livelock us — after the cap we accept the latest consistent-enough
-    // translation (the per-block coherence check will still catch a later
-    // change).
+    // can't livelock us — after the cap return the last translation without
+    // caching it or relabelling older entries with a newer generation.
+    bool cacheable = true;
     for (int attempt = 0; ; attempt++) {
 #ifdef GUEST_ARM64
-        // Clear the stale mark before reading the generation: a change this
-        // read misses marks the TLB stale again (mmu_tlbs_stale()).
+        // A change missed by the following generation read must mark us again.
         __atomic_store_n(&tlb->stale, 0, __ATOMIC_SEQ_CST);
 #endif
         gen = __atomic_load_n(&tlb->mmu->changes, __ATOMIC_SEQ_CST);
@@ -125,13 +160,14 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
         tlb->mem_changes = gen;
         ptr = mmu_translate(tlb->mmu, TLB_PAGE(addr), type);
         // Re-read after translate; if unchanged, ptr is consistent with `gen`.
-        if (__atomic_load_n(&tlb->mmu->changes, __ATOMIC_ACQUIRE) == gen)
+        if (__atomic_load_n(&tlb->mmu->changes, __ATOMIC_SEQ_CST) == gen)
             break;
         if (attempt >= 8) {
-            // Refresh gen to the post-translate value so the entry we stamp is
-            // at least self-consistent with this last translation.
-            gen = __atomic_load_n(&tlb->mmu->changes, __ATOMIC_ACQUIRE);
-            tlb->mem_changes = gen;
+            tlb_flush(tlb);
+#ifdef GUEST_ARM64
+            __atomic_store_n(&tlb->stale, TLB_STALE, __ATOMIC_SEQ_CST);
+#endif
+            cacheable = false;
             break;
         }
         // Raced with a concurrent remap — retry with the fresh generation.
@@ -142,6 +178,8 @@ __no_instrument void *tlb_handle_miss(struct tlb *tlb, addr_t addr, int type) {
     }
 
     tlb->dirty_page = TLB_PAGE(addr);
+    if (!cacheable)
+        return ptr + PGOFFSET(addr);
 
     struct tlb_entry *tlb_ent = &tlb->entries[TLB_INDEX(addr)];
     tlb_ent->page = TLB_PAGE(addr);
@@ -479,46 +517,6 @@ __no_instrument int c_atomic_cas(struct tlb *tlb, addr_t addr, uint64_t expected
     }
 }
 
-// 128-bit atomic compare-and-swap for the CASP (Compare-And-Swap Pair)
-// instruction. CASP atomically compares/swaps a 16-byte pair — this MUST be
-// a single atomic 128-bit operation, not two 64-bit CAS, otherwise a torn
-// update can break lock-free algorithms that rely on the pair being updated
-// atomically (e.g. libpas's pas_versioned_field {value, version}).
-//
-// exp_lo/exp_hi = expected pair (Rs, Rs+1); des_lo/des_hi = desired pair
-// (Rt, Rt+1). On return, *old_lo/*old_hi hold the actual old pair (the CAS
-// writes the old value back into the expected registers, success or fail).
-// Returns 0 on success (host ptr valid), -1 on segfault.
-__no_instrument int c_atomic_cas128(struct tlb *tlb, addr_t addr,
-                                    uint64_t exp_lo, uint64_t exp_hi,
-                                    uint64_t des_lo, uint64_t des_hi,
-                                    uint64_t *old_lo, uint64_t *old_hi) {
-    if (old_lo == NULL || old_hi == NULL)
-        return -1;
-    // CASP requires 16-byte alignment; real hardware raises an alignment fault
-    // otherwise. Enforce it: an unaligned __atomic_compare_exchange_16 on a
-    // misaligned pointer is not lock-free (it takes libatomic's global lock),
-    // so it would silently lose atomicity against a correctly-aligned CASP from
-    // another thread. Return -1 so the caller raises INT_GPF like the HW fault.
-    if (addr & 0xf)
-        return -1;
-    // 16-byte access must not straddle a page boundary for a single ptr.
-    if (PGOFFSET(addr) > PAGE_SIZE - 16)
-        return -1;
-    void *ptr = __tlb_write_ptr(tlb, addr);
-    if (ptr == NULL)
-        return -1;
-    __uint128_t exp = ((__uint128_t)exp_hi << 64) | (__uint128_t)exp_lo;
-    __uint128_t des = ((__uint128_t)des_hi << 64) | (__uint128_t)des_lo;
-    __atomic_compare_exchange_n((__uint128_t *)ptr, &exp, des,
-                                false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    // exp is updated to the actual old value on failure (and unchanged =
-    // old value on success).
-    *old_lo = (uint64_t)exp;
-    *old_hi = (uint64_t)(exp >> 64);
-    return 0;
-}
-
 // STXR atomic compare-and-swap helper for LDXR/STXR emulation.
 // Compares memory at addr with expected_val, if equal stores new_val.
 // Returns 0 on success (CAS succeeded), 1 on failure (CAS lost race),
@@ -564,47 +562,10 @@ __no_instrument int c_stxr_cas(struct tlb *tlb, addr_t addr,
     }
 }
 
-// STXP atomic compare-and-swap helper for LDXP/STXP pair-exclusive emulation.
-// A pair-exclusive store must atomically write BOTH registers only if memory
-// still holds the pair loaded by LDXP — emulating it as a plain store pair
-// that always "succeeds" tears lock-free algorithms (e.g. libpas versioned
-// fields via __atomic_compare_exchange_16 outline fallbacks) under threads.
-// size: 2 = 32-bit pair (one 64-bit CAS), 3 = 64-bit pair (one 128-bit CAS).
-// Returns 0 on CAS success, 1 on CAS failure, -1 on segfault/misaligned.
-__no_instrument int c_stxp_cas(struct tlb *tlb, addr_t addr,
-                               uint64_t exp1, uint64_t exp2,
-                               uint64_t new1, uint64_t new2, uint32_t size) {
-    if (size == 2) {
-        uint64_t exp = (uint32_t)exp1 | ((uint64_t)(uint32_t)exp2 << 32);
-        uint64_t des = (uint32_t)new1 | ((uint64_t)(uint32_t)new2 << 32);
-        void *ptr = __tlb_write_ptr(tlb, addr);
-        if (ptr == NULL)
-            return -1;
-        return __atomic_compare_exchange_n((uint64_t *)ptr, &exp, des,
-                                           false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
-    }
-    if (size != 3)
-        return -1;
-    // STXP requires 16-byte alignment; unaligned pair-exclusives fault on real
-    // hardware. Enforce it — an unaligned __atomic_compare_exchange_16 is not
-    // lock-free (libatomic global lock), silently losing atomicity. Return -1
-    // so the caller raises INT_GPF like the HW alignment fault.
-    if (addr & 0xf)
-        return -1;
-    // 16-byte access must not straddle a page.
-    if (PGOFFSET(addr) > PAGE_SIZE - 16)
-        return -1;
-    void *ptr = __tlb_write_ptr(tlb, addr);
-    if (ptr == NULL)
-        return -1;
-    __uint128_t exp = ((__uint128_t)exp2 << 64) | (__uint128_t)exp1;
-    __uint128_t des = ((__uint128_t)new2 << 64) | (__uint128_t)new1;
-    return __atomic_compare_exchange_n((__uint128_t *)ptr, &exp, des,
-                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
-}
-
 // LDP/STP helper functions for pair loads/stores
 // Return: 0 on success, -1 on segfault
+static lock_t pair_atomic_lock = LOCK_INITIALIZER;
+
 __no_instrument int c_ldp64(struct tlb *tlb, addr_t addr, uint64_t *val1, uint64_t *val2) {
     void *ptr1 = __tlb_read_ptr(tlb, addr);
     if (ptr1 == NULL) {
@@ -660,6 +621,92 @@ __no_instrument int c_stp32(struct tlb *tlb, addr_t addr, uint32_t val1, uint32_
     *(uint32_t *)ptr1 = val1;
     *(uint32_t *)ptr2 = val2;
     return 0;
+}
+
+// STXP/STLXP pair compare-and-store helper.
+// Returns 0 on success, 1 on exclusive-store failure, -1 on fault.
+__no_instrument int c_stxp_pair(struct tlb *tlb, addr_t addr,
+                                uint64_t expected_lo, uint64_t expected_hi,
+                                uint64_t new_lo, uint64_t new_hi,
+                                uint32_t size) {
+    void *ptr = __tlb_write_ptr(tlb, addr);
+    if (ptr == NULL)
+        return -1;
+
+    if (size == 2) {
+        if (addr & 7)
+            return -1;
+        uint64_t expected = (uint32_t)expected_lo |
+                ((uint64_t)(uint32_t)expected_hi << 32);
+        uint64_t desired = (uint32_t)new_lo |
+                ((uint64_t)(uint32_t)new_hi << 32);
+        return __atomic_compare_exchange_n((uint64_t *)ptr, &expected, desired,
+                                           false, __ATOMIC_SEQ_CST,
+                                           __ATOMIC_SEQ_CST) ? 0 : 1;
+    }
+
+    if (size == 3) {
+        if ((addr & 0xf) || PGOFFSET(addr) + 16 > PAGE_SIZE)
+            return -1;
+        __uint128_t expected = ((__uint128_t)expected_hi << 64) | expected_lo;
+        __uint128_t desired = ((__uint128_t)new_hi << 64) | new_lo;
+        return __atomic_compare_exchange_n((__uint128_t *)ptr, &expected, desired,
+                                           false, __ATOMIC_SEQ_CST,
+                                           __ATOMIC_SEQ_CST) ? 0 : 1;
+    }
+
+    return -1;
+}
+
+// CASP/CASPA/CASPL/CASPAL helper. *old_lo/*old_hi enter with the expected
+// pair and are replaced with the actual memory pair, matching AArch64 CASP
+// writeback semantics. Returns 0 on a valid access, -1 on segfault.
+__no_instrument int c_casp_pair(struct tlb *tlb, addr_t addr,
+                                uint64_t *old_lo, uint64_t *old_hi,
+                                uint64_t new_lo, uint64_t new_hi,
+                                uint32_t size) {
+    if (size == 3 && (addr & 0xf))
+        return -1;
+
+    int result = -1;
+
+    lock(&pair_atomic_lock);
+    if (size == 2) {
+        void *ptr1 = __tlb_write_ptr(tlb, addr);
+        void *ptr2 = __tlb_write_ptr(tlb, addr + 4);
+        if (ptr1 != NULL && ptr2 != NULL) {
+            uint32_t expected_lo = (uint32_t)*old_lo;
+            uint32_t expected_hi = (uint32_t)*old_hi;
+            uint32_t cur_lo = *(uint32_t *)ptr1;
+            uint32_t cur_hi = *(uint32_t *)ptr2;
+            if (cur_lo == expected_lo && cur_hi == expected_hi) {
+                *(uint32_t *)ptr1 = (uint32_t)new_lo;
+                *(uint32_t *)ptr2 = (uint32_t)new_hi;
+            }
+            *old_lo = cur_lo;
+            *old_hi = cur_hi;
+            result = 0;
+        }
+    } else if (size == 3) {
+        void *ptr1 = __tlb_write_ptr(tlb, addr);
+        void *ptr2 = __tlb_write_ptr(tlb, addr + 8);
+        if (ptr1 != NULL && ptr2 != NULL) {
+            uint64_t expected_lo = *old_lo;
+            uint64_t expected_hi = *old_hi;
+            uint64_t cur_lo = *(uint64_t *)ptr1;
+            uint64_t cur_hi = *(uint64_t *)ptr2;
+            if (cur_lo == expected_lo && cur_hi == expected_hi) {
+                *(uint64_t *)ptr1 = new_lo;
+                *(uint64_t *)ptr2 = new_hi;
+            }
+            *old_lo = cur_lo;
+            *old_hi = cur_hi;
+            result = 0;
+        }
+    }
+    unlock(&pair_atomic_lock);
+
+    return result;
 }
 
 // Interleaved SIMD load (LD2/LD3/LD4)

@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <inttypes.h>
+#include <time.h>
 
 const char *proc_ish_version = "";
 char **(*get_all_defaults_keys)(void);
@@ -162,25 +164,41 @@ static int proc_ish_show_version(struct proc_entry *UNUSED(entry), struct proc_d
     return 0;
 }
 
+// Read-only observation for diagnostic clock correlation. Does not initialize
+// the backend, allocate executable memory, or alter any clock/policy state.
+static int proc_ish_profile_clock(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) < 0 || t.tv_sec < 0 ||
+            t.tv_nsec < 0 || t.tv_nsec >= 1000000000L ||
+            (uint64_t)t.tv_sec > (UINT64_MAX - (uint64_t)t.tv_nsec) / 1000000000ULL)
+        return _EIO;
+    uint64_t ns = (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+    proc_printf(buf, "{\"schema\":1,\"clock\":\"monotonic\",\"ns\":\"%" PRIu64 "\"}\n", ns);
+    return 0;
+}
+
 #ifdef ISH_JIT
 #include "asbestos/guest-arm64/jit.h"
-// Whether the JIT / AOT images are in use (asbestos/guest-arm64/jit.h).
-static int proc_ish_show_jit(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
-    size_t size = 16384;
-    char *text = malloc(size);
-    if (text == NULL)
-        return _ENOMEM;
-    jit_describe(text, size);
+static int proc_ish_jit_show(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    char *text = malloc(16384);
+    if (!text) return _ENOMEM;
+    jit_describe(text, 16384);
     proc_printf(buf, "%s", text);
     free(text);
     return 0;
 }
-// pwrite, not update: an unknown command fails the write.
-static ssize_t proc_ish_write_jit(struct proc_entry *UNUSED(entry), struct proc_data *data, off_t UNUSED(off)) {
-    return jit_control(data->data, data->size) == 0 ? (ssize_t) data->size : _EINVAL;
+static int proc_ish_jit_layout_show(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
+    char text[2048];
+    jit_layout_describe(text,sizeof(text));
+    proc_printf(buf,"%s",text);
+    return 0;
+}
+static ssize_t proc_ish_jit_update(struct proc_entry *UNUSED(entry), struct proc_data *buf,
+                                  off_t UNUSED(offset)) {
+    // jit_control returns 0 on success, -1 for an unknown command.
+    return jit_control(buf->data, buf->size) == 0 ? (ssize_t)buf->size : _EINVAL;
 }
 #endif
-
 // [T-ish-poll-spin-guard] Poll wakeup counters and guard switches (fs/poll.c).
 static int proc_ish_show_poll_spin(struct proc_entry *UNUSED(entry), struct proc_data *buf) {
     char text[512];
@@ -193,13 +211,15 @@ static ssize_t proc_ish_write_poll_spin(struct proc_entry *UNUSED(entry), struct
 }
 
 struct proc_children proc_ish_children = PROC_CHILDREN({
+#ifdef ISH_JIT
+    {"jit", S_IFREG | 0644, .show = proc_ish_jit_show, .pwrite = proc_ish_jit_update},
+    {"jit-layout", S_IFREG | 0444, .show = proc_ish_jit_layout_show},
+#endif
+    {"profile-clock", S_IFREG | 0444, .show = proc_ish_profile_clock},
     {"colors", .show = proc_ish_show_colors},
     {".defaults", S_IFDIR, .readdir = proc_ish_underlying_defaults_readdir},
     {"defaults", S_IFDIR, .readdir = proc_ish_defaults_readdir},
     {"documents", .show = proc_ish_show_documents},
-#ifdef ISH_JIT
-    {"jit", .show = proc_ish_show_jit, .pwrite = proc_ish_write_jit},
-#endif
     {"poll_spin", .show = proc_ish_show_poll_spin, .pwrite = proc_ish_write_poll_spin},
     {"version", .show = proc_ish_show_version},
 });

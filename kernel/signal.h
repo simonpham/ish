@@ -1,6 +1,7 @@
 #ifndef SIGNAL_H
 #define SIGNAL_H
 
+#include <stddef.h>
 #include "misc.h"
 #include "util/list.h"
 #include "util/sync.h"
@@ -84,6 +85,12 @@ struct siginfo_ {
     int_t sig;
     int_t sig_errno;
     int_t code;
+#if defined(GUEST_ARM64)
+    // 64-bit Linux aligns the _sifields union to 8 bytes, so si_pid/si_uid
+    // start at offset 16, not offset 12. Signal handlers in runtimes such as
+    // JavaScriptCore inspect these fields for thread-directed signals.
+    int_t _pad0;
+#endif
     union {
         struct {
             pid_t_ pid;
@@ -157,8 +164,6 @@ void sigmask_set_temp(sigset_t_ mask);
 struct sighand {
     atomic_uint refcount;
     struct sigaction_ action[NUM_SIGS];
-    addr_t altstack;
-    dword_t altstack_size;
     lock_t lock;
 };
 struct sighand *sighand_new(void);
@@ -219,6 +224,7 @@ dword_t sys_sigaltstack(addr_t ss, addr_t old_ss);
 int_t sys_rt_sigsuspend(addr_t mask_addr, uint_t size);
 int_t sys_pause(void);
 int_t sys_rt_sigtimedwait(addr_t set_addr, addr_t info_addr, addr_t timeout_addr, uint_t set_size);
+int_t sys_signalfd4(int_t fd_no, addr_t mask_addr, size_t mask_size, int_t flags);
 
 dword_t sys_kill(pid_t_ pid, dword_t sig);
 dword_t sys_tkill(pid_t_ tid, dword_t sig);
@@ -258,6 +264,7 @@ struct sigcontext_ {
     // recovered, and async preemption hung).
     uint8_t __reserved[4096] __attribute__((aligned(16)));
 };
+_Static_assert(offsetof(struct sigcontext_, __reserved) == 288, "AArch64 signal extension alignment");
 
 struct ucontext_ {
     uint64_t flags;

@@ -19,7 +19,13 @@ static int proc_lookup(const char *path, struct proc_entry *entry) {
         unsigned long index = 0;
         struct proc_entry next_entry = {0};
         char entry_name[MAX_NAME];
-        while (proc_dir_read(entry, &index, &next_entry)) {
+        // Root lookup must not scan every PID below the requested name.
+        // Dynamic subdirectories retain their normal enumeration semantics.
+        bool root = entry->meta == &proc_root;
+        while (root ? proc_root_lookup(component, &next_entry) :
+                proc_dir_read(entry, &index, &next_entry)) {
+            if (root)
+                index = next_entry.index + 1;
             // tack on some dynamically generated attributes
             if (next_entry.meta->parent == NULL)
                 next_entry.meta->parent = entry->meta;
@@ -29,6 +35,8 @@ static int proc_lookup(const char *path, struct proc_entry *entry) {
             if (next_entry.meta->inode == 0)
                 next_entry.meta->inode = index + 1;
 
+            if (root)
+                goto found;
             proc_entry_getname(&next_entry, entry_name);
             if (strcmp(entry_name, component) == 0)
                 goto found;
@@ -118,27 +126,14 @@ static int proc_refresh_data(struct fd *fd) {
 }
 
 static off_t_ proc_seek(struct fd *fd, off_t_ off, int whence) {
-    // pread-backed entries have no snapshot to size, and their offset is an
-    // address rather than a position in a buffer — /proc/<pid>/mem is read by
-    // seeking to the guest address and reading. Seek them without an end
-    // bound instead of refreshing (which would have no show() to call).
-    // LSEEK_END is meaningless for an address space, so it stays refused.
-    if (fd->proc.entry.meta->pread != NULL) {
-        if (whence == LSEEK_END)
-            return _EINVAL;
-        // generic_seek checks for a negative result on the CUR and END paths
-        // but not on LSEEK_SET, which stores the offset verbatim. Since
-        // fd->offset is unsigned, a negative would wrap to a huge value and
-        // then be truncated into a guest address by the pread handler, so
-        // reject it up front. Returning before generic_seek also leaves
-        // fd->offset untouched — a failed seek must not move the file.
-        // (Linux returns EINVAL for a negative resulting position too.)
-        if (whence == LSEEK_SET && off < 0)
-            return _EINVAL;
-        int err = generic_seek(fd, off, whence, 0);
+    struct proc_entry *entry = &fd->proc.entry;
+    if (entry->meta->seek != NULL) {
+        qword_t position = fd->offset;
+        int err = entry->meta->seek(entry, &position, off, whence);
         if (err < 0)
             return err;
-        return fd->offset;
+        fd->offset = position;
+        return (off_t_) position;
     }
 
     int err = proc_refresh_data(fd);
@@ -226,6 +221,7 @@ static int proc_readdir(struct fd *fd, struct dir_entry *entry) {
         return 0;
     proc_entry_getname(&proc_entry, entry->name);
     entry->inode = proc_entry.meta->inode;
+    entry->type = dirent_type_from_mode(proc_entry_mode(&proc_entry));
     proc_entry_cleanup(&proc_entry);
     return 1;
 }
@@ -282,29 +278,31 @@ void proc_buf_append(struct proc_data *buf, const void *data, size_t size) {
     proc_buf_write(buf, data, size, buf->size);
 }
 
+// Adapted from OpenMinis/ish-arm64 abaa7144: vsnprintf returns the required
+// length, which can exceed the stack buffer (notably for native/AOT stats).
 void proc_printf(struct proc_data *buf, const char *format, ...) {
     char data[4096];
-    va_list args, again;
+    va_list args, copy;
     va_start(args, format);
-    va_copy(again, args);
+    va_copy(copy, args);
     int size = vsnprintf(data, sizeof(data), format, args);
     va_end(args);
-    // vsnprintf returns the length the whole text needs: longer ones (e.g.
-    // /proc/ish/jit with many images) are formatted again on the heap instead
-    // of appending past the end of data
-    if (size >= (int) sizeof(data)) {
-        char *big = malloc((size_t) size + 1);
-        if (big) {
-            vsnprintf(big, (size_t) size + 1, format, again);
-            proc_buf_append(buf, big, (size_t) size);
-            free(big);
+    if (size > 0 && (size_t) size < sizeof(data)) {
+        proc_buf_append(buf, data, (size_t) size);
+    } else if (size > 0) {
+        char *full = malloc((size_t) size + 1);
+        if (full != NULL) {
+            int written = vsnprintf(full, (size_t) size + 1, format, copy);
+            if (written > 0)
+                proc_buf_append(buf, full, (size_t) (written < size ? written : size));
+            free(full);
         } else {
+            // Preserve the existing best-effort interface without reading
+            // past initialized bytes when the larger allocation fails.
             proc_buf_append(buf, data, sizeof(data) - 1);
         }
-    } else if (size > 0) {
-        proc_buf_append(buf, data, (size_t) size);
     }
-    va_end(again);
+    va_end(copy);
 }
 
 const struct fs_ops procfs = {

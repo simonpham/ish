@@ -9,18 +9,6 @@
 #include "util/sync.h"
 #include "misc.h"
 
-// Lazy reservation for MAP_NORESERVE regions (JSC heap cage, etc.).
-// Records address range and permissions without allocating page table entries.
-// Pages are materialized on demand when faulted. Used by both x86 and ARM64
-// guests so memory.c can call into the reservation API unconditionally.
-struct mem_reservation {
-    page_t start;
-    pages_t pages;
-    unsigned flags;
-    struct mem_reservation *next;
-};
-
-#ifdef GUEST_ARM64
 // ARM64: 4-level page table for 48-bit address space
 // L0[512] → L1[512] → L2[512] → L3[512 pt_entry]
 // 9+9+9+9 = 36-bit page number + 12-bit offset = 48-bit address
@@ -34,6 +22,16 @@ struct mem_reservation {
 // Page table intermediate node (L0, L1, L2)
 struct pt_node {
     void *children[PT_ENTRIES]; // pt_node* for L0-L2, pt_entry* array for L3
+};
+
+// Lazy reservation for MAP_NORESERVE regions (JSC heap cage, etc.).
+// Records address range and permissions without allocating page table entries.
+// Pages are materialized on demand when faulted.
+struct mem_reservation {
+    page_t start;
+    pages_t pages;
+    unsigned flags;
+    struct mem_reservation *next;
 };
 
 struct mem {
@@ -56,38 +54,17 @@ struct mem {
 
 // Address space layout for ARM64 guest.
 // 48-bit address space with 4-level page table and 48-bit JIT masks.
-// Keep stack and mmap in the low 4GB region (same as x86) so that page table
-// walks are shallow (L0[0]→L1[0]→L2→L3 — the first two levels are always
+// Keep default stack and mmap allocations in the low 4GB region so that page
+// table walks are shallow (L0[0]→L1[0]→L2→L3 — the first two levels are always
 // index 0 and stay hot in cache). The 48-bit infrastructure remains available
 // for explicit high-address mmap hints (e.g., V8 CodeRange).
 #define STACK_TOP_PAGE    0xffffeULL        // guard page at 0xffffe000
 #define STACK_INIT_PAGE   0xffffdULL        // initial stack page (growsdown)
 #define STACK_TOP_ADDR    0xffffe000ULL     // SP starts here
-#define MMAP_HOLE_START   0xefffdULL        // mmap search starts here (same as x86)
+#define MMAP_HOLE_START   0xefffdULL        // mmap search starts here
 #define MMAP_HOLE_END     0x100ULL          // mmap search ends here (above guard pages)
 // Upper bound for valid user addresses (page number, 48-bit / 4K = 36-bit)
 #define USER_ADDR_MAX_PAGE  0xFFFFFFFFFULL
-
-#else
-// x86: 2-level flat page table for 32-bit address space
-// pgdir[1024] → pt_entry[1024]
-#define MEM_PGDIR_SIZE (1 << 10)
-
-struct mem {
-    struct pt_entry **pgdir;
-    int pgdir_used;
-
-    struct mmu mmu;
-
-    page_t mmap_hint;
-
-    // Lazy MAP_NORESERVE reservations (V8 cage etc.). Shared with ARM64.
-    struct mem_reservation *reservations;
-
-    wrlock_t lock;
-    lock_t cow_lock;
-};
-#endif
 
 // Initialize the address space
 void mem_init(struct mem *mem);
@@ -110,15 +87,17 @@ void mem_next_page(struct mem *mem, page_t *page);
 struct data {
     void *data; // immutable
     size_t size; // also immutable
+    // Shared admitted debt is released only on final host-backing destruction.
+    // memory.c temporarily uses the high bit to serialize bounded upgrade claims;
+    // a held mapping ref prevents destruction while a claim is in flight.
+    _Atomic uint64_t policy_bytes;
     atomic_uint refcount;
 
     // for display in /proc/pid/maps
     struct fd *fd;
     size_t file_offset;
+    int jit_mod; // module cache; unconditional for app/kernel layout parity
     const char *name;
-    // Guest module id + 1 for the ARM64 JIT (asbestos/guest-arm64/jit.c), 0
-    // until looked up. Not under ISH_JIT: app code sees this struct too.
-    int jit_mod;
 #if LEAK_DEBUG
     int pid;
     addr_t dest;
@@ -156,16 +135,12 @@ struct pt_entry {
 bool pt_is_hole(struct mem *mem, page_t start, pages_t pages);
 page_t pt_find_hole(struct mem *mem, pages_t size);
 
-// Reservation API is available for both x86 and ARM64 guests.
-struct mem_reservation *mem_find_reservation(struct mem *mem, page_t page);
-void mem_remove_reservations(struct mem *mem, page_t start, pages_t pages);
-
-#ifdef GUEST_ARM64
+page_t pt_find_hole_high(struct mem *mem, pages_t size);
 int pt_map_lazy(struct mem *mem, page_t start, pages_t pages, unsigned flags);
-// Find a hole for a V8-style large reservation. Prefers addresses
-// above 4GB so heap pointers are non-canonical in low 32 bits.
-page_t pt_find_hole_for_reservation(struct mem *mem, pages_t size);
-#endif
+struct mem_reservation *mem_find_reservation(struct mem *mem, page_t page);
+bool mem_range_has_reservation(struct mem *mem, page_t start, pages_t pages);
+void mem_remove_reservations(struct mem *mem, page_t start, pages_t pages);
+int mem_set_reservation_flags(struct mem *mem, page_t start, pages_t pages, unsigned flags);
 
 // Map memory + offset into fake memory, unmapping existing mappings. Takes
 // ownership of memory. It will be freed with:
@@ -177,27 +152,6 @@ int pt_map_nothing(struct mem *mem, page_t page, pages_t pages, unsigned flags);
 int pt_unmap(struct mem *mem, page_t start, pages_t pages);
 // like pt_unmap but doesn't care if part of the range isn't mapped
 int pt_unmap_always(struct mem *mem, page_t start, pages_t pages);
-
-// [T-ish-cluster-commit] Commit the faulting page as part of an aligned,
-// host-page-sized cluster so a 4KB guest page doesn't consume a whole 16KB
-// host page. Degrades to a single-page commit whenever the cluster's other
-// pages are already mapped or `same_flags` rejects them; on a 4KB-page host
-// it is exactly pt_map_nothing(page, 1). Reports how many pages were actually
-// committed via `committed_out` (NULL if not needed) so callers can keep
-// anonymous-page accounting exact. Caller must hold mem->lock for WRITING.
-int pt_map_cluster(struct mem *mem, page_t page, unsigned flags,
-                   bool (*same_flags)(struct mem *mem, page_t page, void *ctx),
-                   void *ctx, pages_t *committed_out);
-
-// [T-ish-cluster-hitrate] Diagnostics: how often the cluster actually fires,
-// and when it does not, why. Any out-param may be NULL.
-void ish_cluster_stats(uint64_t *calls, uint64_t *full, uint64_t *single,
-                       uint64_t *why_mapped, uint64_t *why_flags,
-                       uint64_t *why_nocluster, uint64_t *why_enomem,
-                       uint64_t *pages_committed);
-// All anonymous host mmaps and the guest pages they backed, across every
-// path — the denominator the cluster hit rate has to be read against.
-void ish_anon_mmap_stats(uint64_t *mmaps, uint64_t *pages);
 // Set the flags on memory
 int pt_set_flags(struct mem *mem, page_t start, pages_t pages, int flags);
 // Copy pages from src memory to dst memory using copy-on-write

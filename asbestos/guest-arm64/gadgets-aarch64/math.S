@@ -1569,7 +1569,7 @@ ccmp_cond_table:
     b ccmp_set_nzcv
     b ccmp_do_compare           // 14: AL (always)
     nop
-    b ccmp_set_nzcv             // 15: NV (never - treat as always false)
+    b ccmp_do_compare           // 15: NV (AArch64 treats NV as always true here)
     nop
 
 ccmp_do_compare:
@@ -1659,7 +1659,7 @@ ccmpi_cond_table:
     b ccmpi_set_nzcv
     b ccmpi_do_compare           // 14: AL (always)
     nop
-    b ccmpi_set_nzcv             // 15: NV (never - treat as always false)
+    b ccmpi_do_compare           // 15: NV (AArch64 treats NV as always true here)
     nop
 
 ccmpi_do_compare:
@@ -1747,7 +1747,7 @@ ccmn_cond_table:
     b ccmn_set_nzcv
     b ccmn_do_compare           // 14: AL (always)
     nop
-    b ccmn_set_nzcv             // 15: NV (never)
+    b ccmn_do_compare           // 15: NV (AArch64 treats NV as always true here)
     nop
 
 ccmn_do_compare:
@@ -1837,7 +1837,7 @@ ccmni_cond_table:
     b ccmni_set_nzcv
     b ccmni_do_compare           // 14: AL (always)
     nop
-    b ccmni_set_nzcv             // 15: NV (never - treat as always false)
+    b ccmni_do_compare           // 15: NV (AArch64 treats NV as always true here)
     nop
 
 ccmni_do_compare:
@@ -3637,6 +3637,45 @@ msub_store:
     // NOP — we don't emulate interrupt masking
     gret
 
+// DC ZVA, Xt - zero a 64-byte naturally aligned data-cache block.
+// Code stream: [gadget addr][rt]
+.gadget dc_zva
+    ldr x8, [_pc]           // rt
+    add _pc, _pc, #8
+    and x8, x8, #0x1f
+
+    add x9, _cpu, #CPU_x0
+    cmp x8, #31
+    b.eq 1f
+    ldr x12, [x9, x8, lsl #3]
+    b 2f
+1:  mov x12, #0             // XZR as the address operand if rt==31
+2:  and x12, x12, #0xffffffffffff
+    and x12, x12, #0xffffffffffffffc0
+
+    stp x19, x20, [sp, #-16]!
+    mov x19, x12
+    save_c
+    sub x0, _tlb, #TLB_entries
+    mov x1, x19
+    mov x2, #64
+    bl NAME(__tlb_zero)
+    mov x20, x0
+    restore_c
+    cbz x20, 3f
+    ldp x19, x20, [sp], #16
+    gret
+
+3:  ldp x19, x20, [sp], #16
+    ldr x8, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
+    str x8, [_cpu, #CPU_segfault_addr]
+    mov w9, #1
+    strb w9, [_cpu, #CPU_segfault_was_write]
+    ldr x8, [_cpu, #LOCAL_jit_saved_pc]
+    str x8, [_cpu, #CPU_pc]
+    mov w0, #INT_GPF
+    b fiber_exit
+
 // MRS Xt, <sysreg> - generic system register read
 // Code stream: [gadget addr][rt][sysreg_id]
 // sysreg_id values:
@@ -3652,6 +3691,10 @@ msub_store:
 //   9 = ID_AA64ISAR0_EL1
 //  10 = ID_AA64ISAR1_EL1
 //  11 = ID_AA64ZFR0_EL1
+//  12 = CNTVCT_EL0
+//  13 = CNTFRQ_EL0
+//  14 = MIDR_EL1
+//  15 = zero-valued feature/debug ID register
 .gadget mrs_sysreg
     ldr x8, [_pc]           // rt
     ldr x11, [_pc, #8]      // sysreg_id
@@ -3688,6 +3731,10 @@ msub_store:
     b.eq .Lmrs_cntvct_el0
     cmp x11, #13
     b.eq .Lmrs_cntfrq_el0
+    cmp x11, #14
+    b.eq .Lmrs_midr_el1
+    cmp x11, #15
+    b.eq .Lmrs_zero
     // Unknown sysreg - return 0
     mov x10, #0
     b .Lmrs_store
@@ -3709,8 +3756,10 @@ msub_store:
     b .Lmrs_store
 
 .Lmrs_dczid_el0:
-    // DC ZVA is prohibited (DZP bit 4 = 1), block size = 4 (64 bytes)
-    mov x10, #0x14
+    // Advertise DC ZVA with a 64-byte block (BS=4 => 4 << 4).
+    // HotSpot probes this register during startup and emits DC ZVA stubs when
+    // block zeroing is available; gadget_dc_zva implements the zeroing.
+    mov x10, #0x4
     b .Lmrs_store
 
 .Lmrs_fpcr:
@@ -3772,6 +3821,17 @@ msub_store:
 .Lmrs_cntfrq_el0:
     // CNTFRQ_EL0 - Counter-timer frequency
     mrs x10, cntfrq_el0
+    b .Lmrs_store
+
+.Lmrs_midr_el1:
+    // MIDR_EL1 - expose a generic ARMv8 Cortex-A53-class ID. Optional
+    // features remain governed by HWCAP/ID_AA64* registers above.
+    movz x10, #0xd034
+    movk x10, #0x410f, lsl #16
+    b .Lmrs_store
+
+.Lmrs_zero:
+    mov x10, #0
     b .Lmrs_store
 
 .Lmrs_store:
@@ -5725,6 +5785,36 @@ msub_store:
     gret
 
 /*
+ * REV16 - Reverse bytes in 16-bit elements (vector)
+ * Code stream: [gadget addr][rd | rn<<8 | Q<<16]
+ * Q: 0=64-bit vector (.8B), 1=128-bit vector (.16B)
+ */
+.gadget rev16_vec
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+
+    and x9, x8, #0x1f       // rd
+    ubfx x10, x8, #8, #5    // rn
+    ubfx x11, x8, #16, #1   // Q
+
+    add x12, _cpu, #CPU_fp
+    lsl x13, x10, #4
+    add x13, x12, x13       // &Vn
+    lsl x14, x9, #4
+    add x14, x12, x14       // &Vd
+
+    ldr q0, [x13]
+    cbz x11, .Lrev16_vec_8b
+    rev16 v0.16b, v0.16b
+    str q0, [x14]
+    gret
+.Lrev16_vec_8b:
+    rev16 v0.8b, v0.8b
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+
+/*
  * REV32 - Reverse bytes in 32-bit elements (vector)
  * Code stream: [gadget addr][rd | rn<<8 | size<<16 | Q<<24]
  *
@@ -5777,36 +5867,6 @@ msub_store:
     gret
 
 .Lrev32_store_low:
-    str d0, [x14]
-    str xzr, [x14, #8]
-    gret
-
-/*
- * REV16 - Reverse bytes within each 16-bit halfword (vector)
- * Code stream: [gadget addr][rd | rn<<8 | Q<<24]  (size always 0 = bytes)
- * Q: 0 = .8B (64-bit vector), 1 = .16B (128-bit vector)
- */
-.gadget rev16_vec
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x12, x8, #24, #1   // Q
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14       // &Vd
-    lsl x15, x10, #4
-    add x15, x13, x15       // &Vn
-
-    ldr q0, [x15]
-    cbz x12, .Lrev16_low
-    rev16 v0.16b, v0.16b
-    str q0, [x14]
-    gret
-.Lrev16_low:
-    rev16 v0.8b, v0.8b
     str d0, [x14]
     str xzr, [x14, #8]
     gret
@@ -5973,6 +6033,158 @@ make_fp_vec_two_reg_misc frintm_vec, frintm
 make_fp_vec_two_reg_misc frintx_vec, frintx
 make_fp_vec_two_reg_misc frintz_vec, frintz
 make_fp_vec_two_reg_misc frinti_vec, frinti
+
+/*
+ * Run a native FP instruction under the guest FPCR/FPSR, then restore the
+ * host thread's state. The conversion gadgets below can round, quiet NaNs and
+ * raise cumulative exceptions, so using the process FP state is incorrect.
+ */
+.macro fp_guest_enter host_fpcr, host_fpsr, scratch_x, scratch_w
+    mrs \host_fpcr, fpcr
+    mrs \host_fpsr, fpsr
+    ldr \scratch_w, [_cpu, #CPU_fpcr]
+    msr fpcr, \scratch_x
+    ldr \scratch_w, [_cpu, #CPU_fpsr]
+    msr fpsr, \scratch_x
+.endm
+
+.macro fp_guest_leave host_fpcr, host_fpsr, scratch_x, scratch_w
+    mrs \scratch_x, fpsr
+    str \scratch_w, [_cpu, #CPU_fpsr]
+    msr fpcr, \host_fpcr
+    msr fpsr, \host_fpsr
+.endm
+
+/*
+ * FCVTN/FCVTN2 - floating-point narrowing conversion.
+ * Code stream: [gadget addr][rd | rn<<8 | size<<16 | Q<<24]
+ * size: 0 = single->half, 1 = double->single
+ * Q: 0 = FCVTN (write lower half, zero upper), 1 = FCVTN2 (preserve lower)
+ */
+.gadget fcvtn_vec
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f       // rd
+    ubfx x10, x8, #8, #5    // rn
+    ubfx x11, x8, #16, #1   // size
+    ubfx x17, x8, #24, #1   // Q / upper destination half
+
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+
+    // Load the source before Vd so rn==rd works for both lower and upper forms.
+    ldr q0, [x15]
+    fp_guest_enter x12, x16, x8, w8
+    cbnz x11, .Lfcvtn_d_to_s
+
+    // Single -> half.
+    cbnz x17, .Lfcvtn2_s_to_h
+    fcvtn v0.4h, v0.4s
+    fp_guest_leave x12, x16, x8, w8
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+.Lfcvtn2_s_to_h:
+    ldr q1, [x14]
+    fcvtn2 v1.8h, v0.4s
+    fp_guest_leave x12, x16, x8, w8
+    str q1, [x14]
+    gret
+
+.Lfcvtn_d_to_s:
+    cbnz x17, .Lfcvtn2_d_to_s
+    fcvtn v0.2s, v0.2d
+    fp_guest_leave x12, x16, x8, w8
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+.Lfcvtn2_d_to_s:
+    ldr q1, [x14]
+    fcvtn2 v1.4s, v0.2d
+    fp_guest_leave x12, x16, x8, w8
+    str q1, [x14]
+    gret
+
+/*
+ * FCVTL/FCVTL2 - floating-point widening conversion.
+ * Code stream: [gadget addr][rd | rn<<8 | size<<16 | Q<<24]
+ * size: 0 = half->single, 1 = single->double
+ * Q: 0 = FCVTL (lower half), 1 = FCVTL2 (upper half)
+ */
+.gadget fcvtl_vec
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f       // rd
+    ubfx x10, x8, #8, #5    // rn
+    ubfx x11, x8, #16, #1   // size
+    ubfx x17, x8, #24, #1   // Q / upper half
+
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+    ldr q0, [x15]
+    fp_guest_enter x12, x16, x8, w8
+
+    cbnz x11, .Lfcvtl_s_to_d
+    cbnz x17, .Lfcvtl2_h_to_s
+    fcvtl v0.4s, v0.4h
+    fp_guest_leave x12, x16, x8, w8
+    str q0, [x14]
+    gret
+.Lfcvtl2_h_to_s:
+    fcvtl2 v0.4s, v0.8h
+    fp_guest_leave x12, x16, x8, w8
+    str q0, [x14]
+    gret
+.Lfcvtl_s_to_d:
+    cbnz x17, .Lfcvtl2_s_to_d
+    fcvtl v0.2d, v0.2s
+    fp_guest_leave x12, x16, x8, w8
+    str q0, [x14]
+    gret
+.Lfcvtl2_s_to_d:
+    fcvtl2 v0.2d, v0.4s
+    fp_guest_leave x12, x16, x8, w8
+    str q0, [x14]
+    gret
+
+/*
+ * FCVTXN/FCVTXN2 - double-to-single round-to-odd narrowing conversion.
+ * Code stream: [gadget addr][rd | rn<<8 | Q<<24]
+ * Q: 0 = FCVTXN (write lower half, zero upper), 1 = FCVTXN2 (preserve lower)
+ */
+.gadget fcvtxn_vec
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+    and x9, x8, #0x1f       // rd
+    ubfx x10, x8, #8, #5    // rn
+    ubfx x17, x8, #24, #1   // Q / upper destination half
+
+    add x13, _cpu, #CPU_fp
+    lsl x14, x9, #4
+    add x14, x13, x14       // &Vd
+    lsl x15, x10, #4
+    add x15, x13, x15       // &Vn
+
+    ldr q0, [x15]           // source first for rn==rd
+    fp_guest_enter x12, x16, x8, w8
+    cbnz x17, .Lfcvtxn2_d_to_s
+    fcvtxn v0.2s, v0.2d
+    fp_guest_leave x12, x16, x8, w8
+    str d0, [x14]
+    str xzr, [x14, #8]
+    gret
+.Lfcvtxn2_d_to_s:
+    ldr q1, [x14]
+    fcvtxn2 v1.4s, v0.2d
+    fp_guest_leave x12, x16, x8, w8
+    str q1, [x14]
+    gret
 
 /*
  * Vector FP compare-with-zero instructions
@@ -6844,7 +7056,10 @@ make_fp_across fminnmv, fminnmv
     ldr x12, [x10]          // low 64 bits
     ldr x13, [x10, #8]      // high 64 bits
 
-    // Translate address for write
+    // Translate address for write. Preserve the guest address in _addr so
+    // pre-indexed writeback (and callers following the load/store convention)
+    // do not see the translated host pointer left by write_prep.
+    mov x23, _addr
     mov x24, x12
     mov x25, x13
     write_prep 128, str_q_1
@@ -6856,6 +7071,7 @@ make_fp_across fminnmv, fminnmv
     str x13, [_addr, #8]
 
     write_done 128, str_q_1
+    mov _addr, x23
     gret
     write_bullshit 128, str_q_1
 
@@ -6890,7 +7106,8 @@ make_fp_across fminnmv, fminnmv
     ldr x16, [x15]          // rt2 low
     ldr x17, [x15, #8]      // rt2 high
     
-    // Save values (write_prep may destroy x0-x3)
+    // Save guest address and values (write_prep may destroy _addr/x0-x3).
+    mov x23, _addr
     mov x19, x13
     mov x20, x14
     mov x21, x16
@@ -6906,6 +7123,7 @@ make_fp_across fminnmv, fminnmv
     str x22, [_addr, #24]
 
     write_done 256, stp_q_1
+    mov _addr, x23
     gret
     write_bullshit 256, stp_q_1
 
@@ -7278,6 +7496,9 @@ make_fp_across fminnmv, fminnmv
     and x23, x8, #0x1f       // rt
     ubfx x24, x8, #8, #5     // rt2
 
+    // Preserve guest address for pre-indexed pair writeback; read_prep
+    // translates _addr to a host pointer.
+    mov x25, _addr
     read_prep 64, ldp_simd_s_1
     ldr w11, [_addr]
     ldr w12, [_addr, #4]
@@ -7294,6 +7515,7 @@ make_fp_across fminnmv, fminnmv
     add x10, x9, x10
     str x12, [x10]
     str xzr, [x10, #8]
+    mov _addr, x25
     gret
     read_bullshit 64, ldp_simd_s_1
 
@@ -7306,6 +7528,7 @@ make_fp_across fminnmv, fminnmv
     and x23, x8, #0x1f
     ubfx x24, x8, #8, #5
 
+    mov x25, _addr
     read_prep 128, ldp_simd_d_1
     ldr x11, [_addr]
     ldr x12, [_addr, #8]
@@ -7320,6 +7543,7 @@ make_fp_across fminnmv, fminnmv
     add x10, x9, x10
     str x12, [x10]
     str xzr, [x10, #8]
+    mov _addr, x25
     gret
     read_bullshit 128, ldp_simd_d_1
 
@@ -7332,6 +7556,7 @@ make_fp_across fminnmv, fminnmv
     and x23, x8, #0x1f
     ubfx x24, x8, #8, #5
 
+    mov x25, _addr
     read_prep 256, ldp_simd_q_1
     ldr x11, [_addr]
     ldr x12, [_addr, #8]
@@ -7348,6 +7573,7 @@ make_fp_across fminnmv, fminnmv
     add x10, x9, x10
     str x13, [x10]
     str x14, [x10, #8]
+    mov _addr, x25
     gret
     read_bullshit 256, ldp_simd_q_1
 
@@ -7523,269 +7749,8 @@ movi_really_zero:
     gret
 
 /*
- * USHL - Unsigned shift left (vector)
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | size<<24 | Q<<26]
- *
- * For each element: Vd[i] = Vn[i] << Vm[i] (if Vm[i] >= 0)
- *                           Vn[i] >> -Vm[i] (if Vm[i] < 0, unsigned right shift)
- *
- * For simplicity, we implement element-by-element operations.
- */
-.gadget ushl_vec
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd (vector dest)
-    ubfx x10, x8, #8, #5    // rn (vector src1)
-    ubfx x11, x8, #16, #5   // rm (vector shift amounts)
-    ubfx x12, x8, #24, #2   // size (0=8b, 1=16b, 2=32b, 3=64b)
-    ubfx x17, x8, #26, #1   // Q (0=64-bit vec, 1=128-bit vec)
-
-    // Get vector register base addresses
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4         // Vd offset
-    add x14, x13, x14       // &Vd
-    lsl x15, x10, #4        // Vn offset
-    add x15, x13, x15       // &Vn
-    lsl x16, x11, #4        // Vm offset
-    add x16, x13, x16       // &Vm
-
-    // Branch based on element size
-    cmp x12, #3
-    b.eq .Lushl_64
-    cmp x12, #2
-    b.eq .Lushl_32
-    cmp x12, #1
-    b.eq .Lushl_16
-    b .Lushl_8
-
-.Lushl_8:
-    // 8-bit elements: 8 or 16 elements
-    ldr x20, [x15]           // Vn low 64 bits
-    ldr x21, [x16]           // Vm low 64 bits
-    mov x22, #0              // result low
-    mov x23, #8              // loop count
-    mov x24, #0              // bit position
-
-.Lushl_8_loop:
-    lsr x25, x20, x24          // shift to get element at bit position x24
-    and x25, x25, #0xff       // extract byte from Vn
-    lsr x26, x21, x24
-    sbfx x26, x26, #0, #8     // extract signed shift amount from Vm
-    cmp x26, #0
-    b.lt .Lushl_8_right
-    lsl x25, x25, x26          // left shift
-    and x25, x25, #0xff
-    b .Lushl_8_store
-.Lushl_8_right:
-    neg x26, x26
-    lsr x25, x25, x26          // right shift
-.Lushl_8_store:
-    lsl x25, x25, x24          // position in result
-    orr x22, x22, x25
-    add x24, x24, #8
-    subs x23, x23, #1
-    b.ne .Lushl_8_loop
-
-    str x22, [x14]           // store low result
-    cbz x17, .Lushl_clear_high
-
-    // Process high 64 bits if Q=1
-    ldr x20, [x15, #8]
-    ldr x21, [x16, #8]
-    mov x22, #0
-    mov x23, #8
-    mov x24, #0
-
-.Lushl_8_hi_loop:
-    lsr x25, x20, x24
-    and x25, x25, #0xff
-    lsr x26, x21, x24
-    sbfx x26, x26, #0, #8
-    cmp x26, #0
-    b.lt .Lushl_8_hi_right
-    lsl x25, x25, x26
-    and x25, x25, #0xff
-    b .Lushl_8_hi_store
-.Lushl_8_hi_right:
-    neg x26, x26
-    lsr x25, x25, x26
-.Lushl_8_hi_store:
-    lsl x25, x25, x24
-    orr x22, x22, x25
-    add x24, x24, #8
-    subs x23, x23, #1
-    b.ne .Lushl_8_hi_loop
-
-    str x22, [x14, #8]
-    gret
-
-.Lushl_16:
-    // 16-bit elements: 4 or 8 elements
-    ldr x20, [x15]
-    ldr x21, [x16]
-    mov x22, #0
-    mov x23, #4
-    mov x24, #0
-
-.Lushl_16_loop:
-    lsr x25, x20, x24
-    and x25, x25, #0xffff
-    lsr x26, x21, x24
-    sbfx x26, x26, #0, #16
-    cmp x26, #0
-    b.lt .Lushl_16_right
-    lsl x25, x25, x26
-    and x25, x25, #0xffff
-    b .Lushl_16_store
-.Lushl_16_right:
-    neg x26, x26
-    lsr x25, x25, x26
-.Lushl_16_store:
-    lsl x25, x25, x24
-    orr x22, x22, x25
-    add x24, x24, #16
-    subs x23, x23, #1
-    b.ne .Lushl_16_loop
-
-    str x22, [x14]
-    cbz x17, .Lushl_clear_high
-
-    ldr x20, [x15, #8]
-    ldr x21, [x16, #8]
-    mov x22, #0
-    mov x23, #4
-    mov x24, #0
-
-.Lushl_16_hi_loop:
-    lsr x25, x20, x24
-    and x25, x25, #0xffff
-    lsr x26, x21, x24
-    sbfx x26, x26, #0, #16
-    cmp x26, #0
-    b.lt .Lushl_16_hi_right
-    lsl x25, x25, x26
-    and x25, x25, #0xffff
-    b .Lushl_16_hi_store
-.Lushl_16_hi_right:
-    neg x26, x26
-    lsr x25, x25, x26
-.Lushl_16_hi_store:
-    lsl x25, x25, x24
-    orr x22, x22, x25
-    add x24, x24, #16
-    subs x23, x23, #1
-    b.ne .Lushl_16_hi_loop
-
-    str x22, [x14, #8]
-    gret
-
-.Lushl_32:
-    // 32-bit elements: 2 or 4 elements
-    ldr x20, [x15]
-    ldr x21, [x16]
-
-    // First 32-bit element
-    and x25, x20, #0xffffffff
-    sbfx x26, x21, #0, #32
-    cmp x26, #0
-    b.lt .Lushl_32_0_right
-    lsl x25, x25, x26
-    and x25, x25, #0xffffffff
-    b .Lushl_32_0_done
-.Lushl_32_0_right:
-    neg x26, x26
-    lsr x25, x25, x26
-.Lushl_32_0_done:
-    mov x22, x25
-
-    // Second 32-bit element
-    lsr x25, x20, #32
-    sbfx x26, x21, #32, #32
-    cmp x26, #0
-    b.lt .Lushl_32_1_right
-    lsl x25, x25, x26
-    and x25, x25, #0xffffffff
-    b .Lushl_32_1_done
-.Lushl_32_1_right:
-    neg x26, x26
-    lsr x25, x25, x26
-.Lushl_32_1_done:
-    orr x22, x22, x25, lsl #32
-
-    str x22, [x14]
-    cbz x17, .Lushl_clear_high
-
-    // High 64 bits if Q=1
-    ldr x20, [x15, #8]
-    ldr x21, [x16, #8]
-
-    and x25, x20, #0xffffffff
-    sbfx x26, x21, #0, #32
-    cmp x26, #0
-    b.lt .Lushl_32_2_right
-    lsl x25, x25, x26
-    and x25, x25, #0xffffffff
-    b .Lushl_32_2_done
-.Lushl_32_2_right:
-    neg x26, x26
-    lsr x25, x25, x26
-.Lushl_32_2_done:
-    mov x22, x25
-
-    lsr x25, x20, #32
-    sbfx x26, x21, #32, #32
-    cmp x26, #0
-    b.lt .Lushl_32_3_right
-    lsl x25, x25, x26
-    and x25, x25, #0xffffffff
-    b .Lushl_32_3_done
-.Lushl_32_3_right:
-    neg x26, x26
-    lsr x25, x25, x26
-.Lushl_32_3_done:
-    orr x22, x22, x25, lsl #32
-
-    str x22, [x14, #8]
-    gret
-
-.Lushl_64:
-    // 64-bit elements: 1 or 2 elements
-    ldr x20, [x15]
-    ldr x21, [x16]
-    sbfx x26, x21, #0, #8     // shift amount (signed, only 8 bits matter)
-    cmp x26, #0
-    b.lt .Lushl_64_right
-    lsl x22, x20, x26
-    b .Lushl_64_done
-.Lushl_64_right:
-    neg x26, x26
-    lsr x22, x20, x26
-.Lushl_64_done:
-    str x22, [x14]
-    cbz x17, .Lushl_clear_high
-
-    ldr x20, [x15, #8]
-    ldr x21, [x16, #8]
-    sbfx x26, x21, #0, #8
-    cmp x26, #0
-    b.lt .Lushl_64_hi_right
-    lsl x22, x20, x26
-    b .Lushl_64_hi_done
-.Lushl_64_hi_right:
-    neg x26, x26
-    lsr x22, x20, x26
-.Lushl_64_hi_done:
-    str x22, [x14, #8]
-    gret
-
-.Lushl_clear_high:
-    str xzr, [x14, #8]
-    gret
-
-/*
  * Macro for NEON three-same register shift instructions.
- * All of SRSHL, URSHL, SQSHL, UQSHL, SQRSHL, UQRSHL are native NEON instructions
+ * USHL, SSHL, SRSHL, URSHL, SQSHL, UQSHL, SQRSHL, UQRSHL use native NEON
  * and support all element sizes including 64-bit (2D with Q=1).
  * Code stream: [gadget addr][rd | rn<<8 | rm<<16 | size<<24 | Q<<26]
  */
@@ -7857,12 +7822,60 @@ movi_really_zero:
 
 // SSHL - Signed shift left (uses arithmetic right shift for negative shift values)
 make_vec_shift_three_same sshl, sshl
+// USHL uses signed low-byte counts and zeroes shifts beyond the lane width.
+make_vec_shift_three_same ushl, ushl
 make_vec_shift_three_same srshl, srshl
 make_vec_shift_three_same urshl, urshl
 make_vec_shift_three_same sqshl, sqshl
 make_vec_shift_three_same uqshl, uqshl
 make_vec_shift_three_same sqrshl, sqrshl
 make_vec_shift_three_same uqrshl, uqrshl
+
+/*
+ * Scalar saturating add/sub: B/H/S/D, clear every inactive bit of Vd.
+ * Load both operands before storing for all aliases. Use guest FP state for
+ * cumulative FPSR.QC, restoring host thread state afterwards.
+ * Stream: [gadget][rd | rn<<8 | rm<<16 | size<<24]
+ */
+.macro make_sat_scalar name, insn
+.gadget \name\()_scalar
+    ldr x8, [_pc], #8
+    and x9, x8, #0x1f
+    ubfx x10, x8, #8, #5
+    ubfx x11, x8, #16, #5
+    ubfx x12, x8, #24, #2
+    add x13, _cpu, #CPU_fp
+    add x14, x13, x9, lsl #4
+    add x15, x13, x10, lsl #4
+    add x16, x13, x11, lsl #4
+    ldr q0, [x15]
+    ldr q1, [x16]
+    fp_guest_enter x19, x20, x21, w21
+    cbz x12, .L\name\()_scalar_b
+    cmp x12, #1
+    b.eq .L\name\()_scalar_h
+    cmp x12, #2
+    b.eq .L\name\()_scalar_s
+    \insn d0, d0, d1
+    b .L\name\()_scalar_store
+.L\name\()_scalar_b:
+    \insn b0, b0, b1
+    b .L\name\()_scalar_store
+.L\name\()_scalar_h:
+    \insn h0, h0, h1
+    b .L\name\()_scalar_store
+.L\name\()_scalar_s:
+    \insn s0, s0, s1
+.L\name\()_scalar_store:
+    str q0, [x14]
+    fp_guest_leave x19, x20, x21, w21
+    gret
+.endm
+
+make_sat_scalar sqadd, sqadd
+make_sat_scalar uqadd, uqadd
+make_sat_scalar sqsub, sqsub
+make_sat_scalar uqsub, uqsub
 
 // Saturating add/sub (support B/H/S/D)
 make_vec_shift_three_same sqadd, sqadd
@@ -13595,6 +13608,49 @@ make_fcvt_to_int fcvtau, fcvtau, fcvtau, fcvtau, fcvtau
     str xzr, [x15, #8]
     gret
 
+/*
+ * FCVT Sd, Hn / FCVT Dd, Hn - scalar FP16 to FP32/FP64 conversion.
+ * Code stream: [gadget addr][rd | rn<<8]
+ */
+.gadget fcvt_h_to_s_scalar
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+
+    and x9, x8, #0x1f       // rd
+    ubfx x10, x8, #8, #5    // rn
+
+    add x13, _cpu, #CPU_fp
+    lsl x14, x10, #4
+    add x14, x13, x14
+    ldr h0, [x14]
+    fcvt s0, h0
+
+    lsl x15, x9, #4
+    add x15, x13, x15
+    str s0, [x15]
+    str xzr, [x15, #4]
+    str xzr, [x15, #8]
+    gret
+
+.gadget fcvt_h_to_d_scalar
+    ldr x8, [_pc]
+    add _pc, _pc, #8
+
+    and x9, x8, #0x1f       // rd
+    ubfx x10, x8, #8, #5    // rn
+
+    add x13, _cpu, #CPU_fp
+    lsl x14, x10, #4
+    add x14, x13, x14
+    ldr h0, [x14]
+    fcvt d0, h0
+
+    lsl x15, x9, #4
+    add x15, x13, x15
+    str d0, [x15]
+    str xzr, [x15, #8]
+    gret
+
 // Macro for FP two-source scalar operations
 // All have same structure: load Vn and Vm, do op, store to Vd
 .macro make_fp2_scalar name, op_d, op_s
@@ -14491,303 +14547,6 @@ make_fp2_scalar fabd, fabd, fabd
     sub x17, x15, x16
     str x17, [x14, x9, lsl #3]  // Rd
     gret
-
-// AND (register, 64-bit, no flags, no shift, no inversion, no XZR/SP)
-// Condition: sf=1, S=0, imm6=0, shift=0, N=0, rn!=31, rm!=31, rd!=31
-// Param: rd | rn<<8 | rm<<16
-.gadget and_reg_64_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    and x17, x15, x16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-// ORR (register, 64-bit, no flags, no shift, no inversion, no XZR/SP)
-// Condition: sf=1, S=0, imm6=0, shift=0, N=0, rn!=31, rm!=31, rd!=31
-// Param: rd | rn<<8 | rm<<16
-.gadget orr_reg_64_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    orr x17, x15, x16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-// EOR (register, 64-bit, no flags, no shift, no inversion, no XZR/SP)
-// Condition: sf=1, S=0, imm6=0, shift=0, N=0, rn!=31, rm!=31, rd!=31
-// Param: rd | rn<<8 | rm<<16
-.gadget eor_reg_64_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    eor x17, x15, x16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-// ADD/SUB/AND/ORR/EOR — 32-bit fast paths.
-// Condition: sf=0, S=0, imm6=0, shift=0, N=0, rn!=31, rm!=31, rd!=31.
-// Each gadget zero-extends the result before storing (w-reg ops do this for free).
-
-.gadget add_reg_32_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    add w17, w15, w16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget sub_reg_32_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    sub w17, w15, w16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget and_reg_32_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    and w17, w15, w16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget orr_reg_32_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    orr w17, w15, w16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget eor_reg_32_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    eor w17, w15, w16
-    str x17, [x14, x9, lsl #3]
-    gret
-
-/*
- * LSL/LSR/ASR immediate — UBFM/SBFM aliases.
- * gen.c emits these when it can decode the alias from immr/imms.
- * Param: rd | rn<<8 | shift<<16  (shift in 0..63)
- */
-.gadget lsl_imm_32
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #6        // shift
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    lsl w17, w15, w11
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget lsl_imm_64
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #6
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    lsl x17, x15, x11
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget lsr_imm_32
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #6
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    lsr w17, w15, w11
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget lsr_imm_64
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #6
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    lsr x17, x15, x11
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget asr_imm_32
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #6
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    asr w17, w15, w11
-    str x17, [x14, x9, lsl #3]
-    gret
-
-.gadget asr_imm_64
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #6
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    asr x17, x15, x11
-    str x17, [x14, x9, lsl #3]
-    gret
-
-// ADDS (register, 32-bit, flag-setting, no shift, no XZR/SP).
-// Condition: sf=0, S=1, imm6=0, shift=0, rn!=31, rm!=31.
-// Param: rd | rn<<8 | rm<<16 (rd=31 allowed for CMN).
-.gadget adds_reg_32_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    adds w3, w15, w16
-    store_flags
-    cmp x9, #31
-    b.eq 1f
-    str x3, [x14, x9, lsl #3]   // w-form already zero-extended
-1:  gret
-
-// SUBS (register, 32-bit, flag-setting, no shift, no XZR/SP).
-// Same conditions as adds_reg_32_nshift.
-.gadget subs_reg_32_nshift
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x10, lsl #3]
-    ldr x16, [x14, x11, lsl #3]
-    subs w3, w15, w16
-    store_flags
-    cmp x9, #31
-    b.eq 1f
-    str x3, [x14, x9, lsl #3]
-1:  gret
-
-// AND (immediate, 64-bit, no flags, no XZR/SP).
-// Condition: sf=1, S=0, rn!=31, rd!=31.
-// Param: rd | rn<<8.  Second slot: imm64.
-.gadget and_imm_64_simple
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]               // imm64
-    add _pc, _pc, #8
-    and x10, x8, #0x1f          // rd
-    ubfx x11, x8, #8, #5        // rn
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x11, lsl #3] // Rn
-    and x17, x15, x9
-    str x17, [x14, x10, lsl #3]
-    gret
-
-// AND (immediate, 32-bit, no flags, no XZR/SP).
-// Condition: sf=0, S=0, rn!=31, rd!=31.
-.gadget and_imm_32_simple
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]
-    add _pc, _pc, #8
-    and x10, x8, #0x1f
-    ubfx x11, x8, #8, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x11, lsl #3]
-    and w17, w15, w9            // w-form auto zero-extends
-    str x17, [x14, x10, lsl #3]
-    gret
-
-// ANDS immediate, 64-bit, flag-setting; rn != 31 (rd=31 = TST allowed).
-// Used heavily in CPython tag/flag tests like `if (PyObject_TypeCheck(...))`.
-.gadget ands_imm_64
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]
-    add _pc, _pc, #8
-    and x10, x8, #0x1f          // rd
-    ubfx x11, x8, #8, #5        // rn (caller guarantees != 31)
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x11, lsl #3]
-    ands x16, x15, x9
-    store_flags
-    cmp x10, #31
-    b.eq 1f
-    str x16, [x14, x10, lsl #3]
-1:  gret
-
-// ANDS immediate, 32-bit, flag-setting; rn != 31.
-.gadget ands_imm_32
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    ldr x9, [_pc]
-    add _pc, _pc, #8
-    and x10, x8, #0x1f
-    ubfx x11, x8, #8, #5
-    add x14, _cpu, #CPU_x0
-    ldr x15, [x14, x11, lsl #3]
-    ands w16, w15, w9
-    store_flags
-    cmp x10, #31
-    b.eq 1f
-    str x16, [x14, x10, lsl #3]   // w-form auto zero-extends
-1:  gret
 
 /*
  * Three-same NEON ops using native instructions (MUL, PMUL, MLA, MLS,
@@ -16204,126 +15963,4 @@ make_widening_accum umlsl, umlsl
     fcmlt d0, d0, #0.0
     str d0, [x14]
     str xzr, [x14, #8]
-    gret
-
-// ---------------------------------------------------------------------------
-// AdvSIMD vector floating-point lane narrow/widen conversions.
-//
-// FCVTN/FCVTN2, FCVTL/FCVTL2, FCVTXN/FCVTXN2 are mandatory ARMv8.0-A Advanced
-// SIMD instructions and iSH advertises `asimd`, but they had no gadget, so any
-// guest executing one was killed (numpy's float64<->float32 .astype() hits
-// them). The host is AArch64 and has these instructions natively, so each
-// gadget is the host instruction plus the lane placement the encoding asks for.
-//
-// Operand word laid out by gen.c: rd | rn<<8 | sz<<16 | Q<<24
-//   sz: for N/XN the source precision, for L the destination precision
-//       (0 = half<->single, 1 = single<->double)
-//   Q:  the "2" variant. FCVTN2/FCVTXN2 write the high 64 bits and preserve
-//       the low ones; FCVTL2 reads the high 64 bits of the source.
-// ---------------------------------------------------------------------------
-
-// FCVTN Vd.<Tb>, Vn.<Ta>  /  FCVTN2 Vd.<Tb>, Vn.<Ta>
-//   sz=0: 4S -> 4H,  sz=1: 2D -> 2S
-.gadget fcvtn_vec
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #1   // sz
-    ubfx x17, x8, #24, #1   // Q ("2" variant)
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14       // &Vd
-    lsl x15, x10, #4
-    add x15, x13, x15       // &Vn
-
-    ldr q0, [x15]
-    cbnz x17, .Lfcvtn_high
-    // Q=0: result in the low 64 bits, upper half zeroed.
-    cbnz x11, .Lfcvtn_low_d
-    fcvtn v0.4h, v0.4s
-    b .Lfcvtn_low_store
-.Lfcvtn_low_d:
-    fcvtn v0.2s, v0.2d
-.Lfcvtn_low_store:
-    str d0, [x14]
-    str xzr, [x14, #8]
-    gret
-.Lfcvtn_high:
-    // Q=1: narrow into the high 64 bits, low half of Vd preserved. Load Vd
-    // first so the host FCVTN2 keeps exactly the bits the guest expects.
-    ldr q1, [x14]
-    cbnz x11, .Lfcvtn_high_d
-    fcvtn2 v1.8h, v0.4s
-    b .Lfcvtn_high_store
-.Lfcvtn_high_d:
-    fcvtn2 v1.4s, v0.2d
-.Lfcvtn_high_store:
-    str q1, [x14]
-    gret
-
-// FCVTL Vd.<Ta>, Vn.<Tb>  /  FCVTL2 Vd.<Ta>, Vn.<Tb>
-//   sz=0: 4H -> 4S,  sz=1: 2S -> 2D
-.gadget fcvtl_vec
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x11, x8, #16, #1   // sz
-    ubfx x17, x8, #24, #1   // Q ("2" variant: read the high half)
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14
-    lsl x15, x10, #4
-    add x15, x13, x15
-
-    ldr q0, [x15]
-    cbnz x17, .Lfcvtl_high
-    // Q=0: widen the low 64 bits.
-    cbnz x11, .Lfcvtl_low_d
-    fcvtl v0.4s, v0.4h
-    b .Lfcvtl_store
-.Lfcvtl_low_d:
-    fcvtl v0.2d, v0.2s
-    b .Lfcvtl_store
-.Lfcvtl_high:
-    // Q=1: widen the high 64 bits.
-    cbnz x11, .Lfcvtl_high_d
-    fcvtl2 v0.4s, v0.8h
-    b .Lfcvtl_store
-.Lfcvtl_high_d:
-    fcvtl2 v0.2d, v0.4s
-.Lfcvtl_store:
-    // The result is always a full 128-bit vector.
-    str q0, [x14]
-    gret
-
-// FCVTXN Vd.2s, Vn.2d  /  FCVTXN2 Vd.4s, Vn.2d
-//   Narrow double->single using round-to-odd. Only sz=1 is defined; gen.c
-//   rejects sz=0 before reaching here.
-.gadget fcvtxn_vec
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-    and x9, x8, #0x1f
-    ubfx x10, x8, #8, #5
-    ubfx x17, x8, #24, #1   // Q ("2" variant)
-
-    add x13, _cpu, #CPU_fp
-    lsl x14, x9, #4
-    add x14, x13, x14
-    lsl x15, x10, #4
-    add x15, x13, x15
-
-    ldr q0, [x15]
-    cbnz x17, .Lfcvtxn_high
-    fcvtxn v0.2s, v0.2d
-    str d0, [x14]
-    str xzr, [x14, #8]
-    gret
-.Lfcvtxn_high:
-    ldr q1, [x14]
-    fcvtxn2 v1.4s, v0.2d
-    str q1, [x14]
     gret

@@ -6,9 +6,8 @@ one module, with every host address the code depends on named. This script
 lays them out as assembly that links into ish:
 
 - code in __TEXT,__ish_aot: each host symbol (movz + 3 movk in the recording)
-  becomes adrp/add + 2 nops, each branch to one of the JIT's shared stubs (the
-  exit stub, the block-end slow paths) a branch to the image's own copy of it,
-  and each direct link the JIT had made a static branch
+  becomes adrp/add + 2 nops, each branch to the JIT's exit stub a branch to
+  the image's own stub, and each direct link the JIT had made a static branch
   whose literal holds the assemble-time offset target - branch;
 - tables in __DATA,__const, described by `struct aot_module` (asbestos/guest-
   arm64/aot.h): module identity (path, size, sha256), translations sorted by
@@ -30,8 +29,6 @@ import re
 import struct
 import subprocess
 import sys
-
-from tqdm import tqdm
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from compact import compact_lines   # noqa: E402
@@ -85,6 +82,24 @@ def link_name(syms, name):
 
 def seg_label(t, s):
     return f'Lt{t}s{s}'
+
+
+def validate_stub_relocs(header, trans):
+    stubs = header.get('stubs', [])
+    if not isinstance(stubs, list) or len(stubs) > 3:
+        sys.exit('invalid shared stub header')
+    for seg in stubs + [s for t in trans for s in t['segs']]:
+        for rel in seg['rel']:
+            if not isinstance(rel, list) or len(rel) < 2 or type(rel[0]) is not int or rel[0] < 0 or ('words' in seg and rel[0] >= len(seg['words'])):
+                sys.exit('invalid relocation position')
+            if rel[1] == 'stub' and (len(rel) != 3 or type(rel[2]) is not int or not 1 <= rel[2] <= len(stubs)):
+                sys.exit('invalid or missing shared stub relocation')
+            if rel[1] == 'sym' and (len(rel) != 3 or not isinstance(rel[2], str)):
+                sys.exit('invalid symbol relocation')
+            if rel[1] == 'exit' and len(rel) != 2:
+                sys.exit('invalid exit relocation')
+            if rel[1] not in ('sym', 'exit', 'stub'):
+                sys.exit('unknown relocation kind')
 
 
 def emit_segment(out, syms, t, s, seg, stats, label=None):
@@ -230,6 +245,26 @@ def sha256_of(path):
 ANCHOR_EVERY = 32
 
 
+def elf_lines(lines):
+    """Translate the compact Mach-O assembly dialect, not its binary layout."""
+    for line in lines:
+        line = line.replace('.section __TEXT,__ish_aot,regular,pure_instructions',
+                            '.section .text.ish_aot,"ax",@progbits')
+        line = line.replace('.section __DATA,__const',
+                            '.section .data.rel.ro.ish_aot,"aw",@progbits')
+        line = line.replace('.section __DATA,__mod_init_func,mod_init_funcs',
+                            '.section .init_array,"aw",@init_array')
+        line = re.sub(r'\b_ish_aot_', 'ish_aot_', line)
+        line = re.sub(r'([A-Za-z_][A-Za-z_0-9]*)@PAGEOFF', r':lo12:\1', line)
+        line = line.replace('@PAGE', '')
+        # Mach-O L* labels are local; ELF needs .L* to avoid collisions when
+        # several images are linked, including their constructors.
+        line = re.sub(r'\b(Laot_\w+|Lt\d+s\d+(?:_l\d+)?|L[kgs]\d+|Ll\d+|Ltrans|Lbyhash|Lfamily|Lpath)\b',
+                      r'.\1', line)
+        yield line
+    yield '    .section .note.GNU-stack,"",@progbits'
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('recording')
@@ -237,6 +272,8 @@ def main():
     ap.add_argument('rootfs')
     ap.add_argument('out')
     ap.add_argument('--name', default='musl')
+    ap.add_argument('--format', choices=['macho', 'elf'], default='macho',
+                    help='assembly dialect for the host linker (default: macho)')
     ap.add_argument('--keep', help='only translations with a segment at one of these file offsets '
                     '(one per line, hex or decimal): the hot code from a profile; the rest runs as gadgets')
     ap.add_argument('--family', help='fnmatch() pattern of the file names this image also serves (other '
@@ -247,23 +284,25 @@ def main():
     ap.add_argument('--no-links', action='store_true', help='no static links between translations: a block '
                     'end enters its successor through the generic path, so it chains to any successor')
     args = ap.parse_args()
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', args.name):
+        sys.exit('invalid image symbol name')
     global NO_LINKS
     NO_LINKS = args.no_links
 
     header, trans = load_recording(args.recording)
+    if header.get('region_exhausted') or header.get('region_full'):
+        sys.exit('incomplete recording: code arena exhausted; record the target module alone or shard it')
     abi = header.get('abi') or (int(args.abi, 16) if args.abi else None)
     if not abi:
         sys.exit(f"❌ {args.recording}: no abi in the header; re-record, or pass --abi of the ish that made it")
     if abi in PRE_COMPACT_ABIS:
         sys.exit(f"❌ {args.recording}: recorded by an ish with the 64-bit table layout (abi {abi:08x}); record "
                  "with a current ish (an image in the compact layout needs its abi)")
-    if header.get('region_full'):
-        sys.exit(f"❌ {args.recording}: the JIT code region filled up while recording, so the translations of "
-                 "what ran after that are missing; record a smaller workload")
     mods = {t['mod'] for t in trans}
     if len(mods) != 1:
         sys.exit(f"❌ expected one module in the recording, got {sorted(mods)}")
     mod = mods.pop()
+    validate_stub_relocs(header, trans)
     mod_file = os.path.join(args.rootfs, mod.lstrip('/'))
     if not os.path.isfile(mod_file):
         sys.exit(f"❌ {mod_file}: module not found in the rootfs")
@@ -273,7 +312,7 @@ def main():
     kept = range(len(trans))
     if args.keep:
         hot = {int(x, 0) for x in open(args.keep).read().split()}
-        kept = [i for i, t in enumerate(trans) if hot & set(segment_offsets(t))]
+        kept = [i for i, t in enumerate(trans) if t['off'] in hot or hot & set(segment_offsets(t))]
         print(f"✂️  keeping {len(kept)} of {len(trans)} translations ({len(hot)} hot offsets)")
     # Stable order: by file offset (the loader binary-searches it), then key.
     order = sorted(kept, key=lambda i: (trans[i]['off'], trans[i]['key']))
@@ -290,7 +329,7 @@ def main():
             stats['labels'].add((ti, si))
 
     code, keep = [], []
-    for ti, t in enumerate(tqdm(trans, desc='🛠  code', unit='tr')):
+    for ti, t in enumerate(trans):
         body = []
         ok = all(emit_segment(body, syms, ti, si, seg, stats) for si, seg in enumerate(t['segs']))
         if not ok:
@@ -305,9 +344,11 @@ def main():
     if dropped:
         sys.exit(f"❌ {len(dropped)} translations reference unnamed host addresses (first: {trans[min(dropped)]['off']:#x})")
 
+    if not trans:
+        sys.exit('profile selection kept no translations')
     exit_stub = header['exit_stub']
     data = []
-    for ti, t in enumerate(tqdm(trans, desc='📋 tables', unit='tr')):
+    for ti, t in enumerate(trans):
         key = list(t['key'])
         key[0] = 0                                     # module word: filled in by the loader
         nunits = key[4]
@@ -352,7 +393,7 @@ def main():
     lines += [f'    .inst 0x{w:08x}' for w in exit_stub]
     for i, stub in enumerate(header.get('stubs', []), 1):
         if not emit_segment(lines, syms, 0, 0, dict(stub, links=[]), stats, f'Laot_stub_{i}'):
-            sys.exit(f"❌ stub {i} of the recording references an unnamed host address")
+            sys.exit(f'stub {i} references an unnamed host address')
     lines += code
     lines += ['    .p2align 2', 'Laot_text_end:', '', '    .section __DATA,__const']
     lines += data
@@ -409,6 +450,8 @@ def main():
               '    .quad Laot_register', '']
     # The tables go out in the compact layout of aot.h (compact.py; the code is unchanged).
     out, _ = compact_lines('\n'.join(lines).split('\n'), abi)
+    if args.format == 'elf':
+        out = elf_lines(out)
     with open(args.out, 'w') as f:
         f.write('\n'.join(out) + '\n')
     print(f"✅ {args.out}: {stats['sym']} symbols, {stats['exit']} exits, "

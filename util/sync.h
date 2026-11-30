@@ -181,6 +181,14 @@ static inline void read_wrlock(wrlock_t *lock) {
     assert(lock->val >= 0);
     lock->val++;
 }
+static inline bool read_wrtrylock(wrlock_t *lock) {
+    int err = pthread_rwlock_tryrdlock(&lock->l);
+    if (err == EBUSY || err == EAGAIN) return false;
+    if (err != 0) __builtin_trap();
+    assert(lock->val >= 0);
+    lock->val++;
+    return true;
+}
 static inline void read_wrunlock(wrlock_t *lock) {
     assert(lock->val > 0);
     lock->val--;
@@ -200,29 +208,14 @@ static inline void __write_wrlock(wrlock_t *lock, const char *file, int line) {
     // itself waiting on those threads to reach a GC safepoint, the whole VM
     // deadlocks (observed intermittently in claude-cli startup). Spinning
     // keeps readers live so they can progress and release, letting the writer
-    // eventually win a trylock.
-    //
-    // We must NEVER fall back to a blocking pthread_rwlock_wrlock here. That is
-    // writer-preferring on macOS/iOS: the moment this thread queues as a waiter,
-    // every subsequent reader blocks until we run — and if we (the writer, e.g.
-    // JSC's GC doing an mmap/munmap sweep) are ourselves waiting for those
-    // reader threads to reach a GC safepoint, the whole VM deadlocks. That is
-    // exactly the intermittent claude/bun startup hang this trylock-spin exists
-    // to prevent. It reproduces far more easily on-device (iOS): slower cores
-    // mean JIT readers hold mem->lock across a longer quantum, so any bounded
-    // spin budget is more likely to be exhausted and hit the blocking fallback.
-    //
-    // The original concern with an unbounded trylock-spin was burning a full
-    // core (livelock) while readers are continuously present. We avoid that
-    // WITHOUT ever blocking: back off to a steady sleep so the spinning writer
-    // yields the CPU each iteration (it is not a busy-spin), and readers keep
-    // making progress and releasing until the writer wins a trylock. This keeps
-    // forward progress for readers guaranteed and the writer non-blocking.
-    struct timespec _ts = {0, 1000}; // 1us initial backoff, grows to a steady sleep
+    // eventually win a trylock. Back off from 1us to a steady 100us sleep;
+    // never fall back to blocking pthread_rwlock_wrlock().
+    long pause_ns = 1000;
     while (pthread_rwlock_trywrlock(&lock->l) != 0) {
-        nanosleep(&_ts, NULL);
-        if (_ts.tv_nsec < 100000) // ramp up to a 100us steady sleep (yields CPU)
-            _ts.tv_nsec *= 2;
+        const struct timespec pause = { .tv_sec = 0, .tv_nsec = pause_ns };
+        nanosleep(&pause, NULL);
+        if (pause_ns < 100000)
+            pause_ns *= 2;
     }
     assert(lock->val == 0);
     lock->val = -1;

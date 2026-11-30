@@ -1,5 +1,6 @@
 #include <string.h>
 #include "util/verbosetrace.h"
+#include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -27,20 +28,10 @@
 #define ISH_INTERNAL
 #include "fs/fake.h"
 #include "fs/tty.h"
+#include "platform/platform.h"
 #include "util/fchdir.h"
 
-static int getpath(int fd, char *buf) {
-#if defined(__linux__)
-    char proc_fd[20];
-    sprintf(proc_fd, "/proc/self/fd/%d", fd);
-    ssize_t size = readlink(proc_fd, buf, MAX_PATH - 1);
-    if (size >= 0)
-        buf[size] = '\0';
-    return size;
-#elif defined(__APPLE__)
-    return fcntl(fd, F_GETPATH, buf);
-#endif
-}
+int realfs_getpath(struct fd *fd, char *buf);
 
 static int open_flags_real_from_fake(int flags) {
     int real_flags = 0;
@@ -101,10 +92,16 @@ static dev_t_ realfs_devnum_for_path(const char *path) {
 
 struct fd *realfs_open(struct mount *mount, const char *path, int flags, int mode) {
     int real_flags = open_flags_real_from_fake(flags);
-    int fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
-    if (fd_no < 0)
-        return ERR_PTR(errno_map());
+    // Allocate before O_CREAT/O_TRUNC can change the backing filesystem.
     struct fd *fd = fd_create(&realfs_fdops);
+    if (fd == NULL)
+        return ERR_PTR(_ENOMEM);
+    int fd_no = openat(mount->root_fd, fix_path(path), real_flags, mode);
+    if (fd_no < 0) {
+        int err = errno_map();
+        free(fd);
+        return ERR_PTR(err);
+    }
     fd->real_fd = fd_no;
     fd->dir = NULL;
 
@@ -141,18 +138,12 @@ static void copy_stat(struct statbuf *fake_stat, struct stat *real_stat) {
     fake_stat->size = real_stat->st_size;
     fake_stat->blksize = real_stat->st_blksize;
     fake_stat->blocks = real_stat->st_blocks;
-    fake_stat->atime = real_stat->st_atime;
-    fake_stat->mtime = real_stat->st_mtime;
-    fake_stat->ctime = real_stat->st_ctime;
-#if __APPLE__
-#define TIMESPEC(x) st_##x##timespec
-#elif __linux__
-#define TIMESPEC(x) st_##x##tim
-#endif
-    fake_stat->atime_nsec = real_stat->TIMESPEC(a).tv_nsec;
-    fake_stat->mtime_nsec = real_stat->TIMESPEC(m).tv_nsec;
-    fake_stat->ctime_nsec = real_stat->TIMESPEC(c).tv_nsec;
-#undef TIMESPEC
+    fake_stat->atime = platform_stat_atime_sec(real_stat);
+    fake_stat->mtime = platform_stat_mtime_sec(real_stat);
+    fake_stat->ctime = platform_stat_ctime_sec(real_stat);
+    fake_stat->atime_nsec = platform_stat_atime_nsec(real_stat);
+    fake_stat->mtime_nsec = platform_stat_mtime_nsec(real_stat);
+    fake_stat->ctime_nsec = platform_stat_ctime_nsec(real_stat);
 }
 
 int realfs_stat(struct mount *mount, const char *path, struct statbuf *fake_stat) {
@@ -174,14 +165,40 @@ int realfs_fstat(struct fd *fd, struct statbuf *fake_stat) {
     if (fstat(fd->real_fd, &real_stat) < 0)
         return errno_map();
     copy_stat(fake_stat, &real_stat);
+
+    // For fakefs/rootfs images we often ship placeholder regular files under
+    // /dev rather than real device nodes. Preserve the Linux-visible device
+    // semantics by reclassifying well-known device paths on fstat(), just like
+    // realfs_stat() already does for path-based lookup.
+    char path[MAX_PATH];
+    if (fd->mount != NULL && realfs_getpath(fd, path) == 0) {
+        dev_t_ devnum = realfs_devnum_for_path(path);
+        if (devnum != 0) {
+            fake_stat->mode = S_IFCHR | 0666;
+            fake_stat->rdev = devnum;
+        }
+    }
     return 0;
+}
+
+static bool realfs_should_surface_eintr(void) {
+    if (current->group->doing_group_exit)
+        return true;
+    if (current->sighand != NULL) {
+        lock(&current->sighand->lock);
+        bool pending = !!(current->pending & ~current->blocked);
+        unlock(&current->sighand->lock);
+        if (pending)
+            return true;
+    }
+    return false;
 }
 
 ssize_t realfs_read(struct fd *fd, void *buf, size_t bufsize) {
     ssize_t res;
     do {
         res = read(fd->real_fd, buf, bufsize);
-    } while (res < 0 && errno == EINTR);
+    } while (res < 0 && errno == EINTR && !realfs_should_surface_eintr());
     if (res < 0)
         return errno_map();
     return res;
@@ -191,7 +208,7 @@ ssize_t realfs_write(struct fd *fd, const void *buf, size_t bufsize) {
     ssize_t res;
     do {
         res = write(fd->real_fd, buf, bufsize);
-    } while (res < 0 && errno == EINTR);
+    } while (res < 0 && errno == EINTR && !realfs_should_surface_eintr());
     if (res < 0)
         return errno_map();
     return res;
@@ -252,6 +269,7 @@ int realfs_readdir(struct fd *fd, struct dir_entry *entry) {
             continue;
         }
         entry->inode = dirent->d_ino;
+        entry->type = dirent->d_type;
         memcpy(entry->name, dirent->d_name, namelen + 1);
         return 1;
     }
@@ -290,6 +308,11 @@ off_t realfs_lseek(struct fd *fd, off_t offset, int whence) {
 }
 
 int realfs_poll(struct fd *fd) {
+    // Linux poll/select report regular files and directories ready for both
+    // directions regardless of open access mode or EOF. No host registration
+    // is needed; read/write themselves still enforce mode and file semantics.
+    if (fd->type == S_IFREG || fd->type == S_IFDIR)
+        return POLLIN | POLLOUT;
     struct pollfd p = {.fd = fd->real_fd, .events = POLLPRI};
     // prevent POLLNVAL
     int flags = fcntl(fd->real_fd, F_GETFL, 0);
@@ -312,11 +335,10 @@ int realfs_poll(struct fd *fd) {
 
     if (p.revents & POLLNVAL) {
         printk("pollnval %d flags %d events %d revents %d\n", fd->real_fd, flags, p.events, p.revents);
-        // Seriously, fuck Darwin. I just want to poll on POLLIN|POLLOUT|POLLPRI.
-        // But if there's almost any kind of error, you just get POLLNVAL back,
-        // and no information about the bits that are in fact set. So ask for each
-        // separately and ignore a POLLNVAL.
-        // This is no longer atomic but I don't really know what to do about that.
+        // Darwin poll can report POLLNVAL for broad event masks without
+        // telling us which individual readiness bits are still meaningful.
+        // Ask for each event class separately and ignore POLLNVAL noise.
+        // This is no longer atomic, but it preserves useful readiness bits.
         int events = 0;
         static const int pollbits[] = {POLLIN, POLLOUT, POLLPRI};
         for (unsigned i = 0; i < sizeof(pollbits)/sizeof(pollbits[0]); i++) {
@@ -415,7 +437,7 @@ ssize_t realfs_readlink(struct mount *mount, const char *path, char *buf, size_t
 }
 
 int realfs_getpath(struct fd *fd, char *buf) {
-    int err = getpath(fd->real_fd, buf);
+    int err = platform_fd_get_path(fd->real_fd, buf, MAX_PATH);
     if (err < 0)
         return err;
 
@@ -466,8 +488,19 @@ int realfs_link(struct mount *mount, const char *src, const char *dst) {
 
 int realfs_unlink(struct mount *mount, const char *path) {
     int res = unlinkat(mount->root_fd, fix_path(path), 0);
-    if (res < 0)
+    if (res < 0) {
+#ifdef __APPLE__
+        // Darwin uses EPERM for directory unlink; Linux callers expect EISDIR.
+        int saved_errno = errno;
+        struct stat statbuf;
+        if (saved_errno == EPERM &&
+                fstatat(mount->root_fd, fix_path(path), &statbuf, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISDIR(statbuf.st_mode))
+            return _EISDIR;
+        errno = saved_errno;
+#endif
         return errno_map();
+    }
     fakefs_record_change(path, FAKEFS_CHANGE_OP_UNLINK);
     return res;
 }

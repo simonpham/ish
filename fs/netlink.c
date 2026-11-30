@@ -7,8 +7,11 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#ifdef __APPLE__
 #include <net/if_dl.h>
 #include <net/if_types.h>
+#endif
+#include <stddef.h>
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
@@ -231,6 +234,7 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
         struct netlink_host_link *l = link_for(links, n_links, ifa->ifa_name, ifa->ifa_flags);
         if (l == NULL || ifa->ifa_addr == NULL)
             continue;
+#ifdef __APPLE__
         if (ifa->ifa_addr->sa_family == AF_LINK) {
             const struct sockaddr_dl *dl = (const struct sockaddr_dl *) (void *) ifa->ifa_addr;
             if (dl->sdl_type == IFT_ETHER)
@@ -260,6 +264,7 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
             }
             continue;
         }
+#endif
         int fam = ifa->ifa_addr->sa_family;
         if (fam != AF_INET && fam != AF_INET6)
             continue;
@@ -299,16 +304,20 @@ int netlink_host_snapshot(struct netlink_host_link **links, size_t *n_links,
             bool link_local = a->local[0] == 0xfe && (a->local[1] & 0xc0) == 0x80;
             // BSD keeps the interface index inside a link-local address
             // (bytes 2-3); Linux does not.
+#ifdef __APPLE__
             if (link_local)
                 a->local[2] = a->local[3] = 0;
+#endif
             a->prefixlen = 128;
             if (ifa->ifa_netmask != NULL) {
                 const struct sockaddr_in6 *m = (const struct sockaddr_in6 *) (void *) ifa->ifa_netmask;
                 size_t have = 16;
+#ifdef __APPLE__
                 // A netmask sockaddr may be shorter than a full one.
                 size_t off = offsetof(struct sockaddr_in6, sin6_addr);
                 if (m->sin6_len < off + 16)
                     have = m->sin6_len > off ? m->sin6_len - off : 0;
+#endif
                 a->prefixlen = prefix_len((const uint8_t *) &m->sin6_addr, have);
             }
             static const uint8_t v6_loopback[16] = {[15] = 1};
