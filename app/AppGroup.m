@@ -108,7 +108,20 @@ NSURL *ContainerURL(void) {
                                                         inDomains:NSUserDomainMask].firstObject;
     return [support URLByAppendingPathComponent:@"LinuxKitAOTBootstrap" isDirectory:YES];
 #else
-    NSString *appGroup = CurrentAppGroups()[0];
-    return [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:appGroup];
+    NSString *appGroup = CurrentAppGroups().firstObject;
+    NSURL *container = appGroup
+        ? [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:appGroup]
+        : nil;
+    if (container == nil) {
+        // No provisioned app group: an unsigned build (the iOS Simulator, a
+        // simulator slice without entitlements) has no group container.
+        // Fall back to the app's own Application Support directory so the
+        // rootfs has somewhere to live; the File Provider is not available
+        // there, which is the only thing the group is needed for.
+        NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                            inDomains:NSUserDomainMask].firstObject;
+        container = [support URLByAppendingPathComponent:@"LinuxKit" isDirectory:YES];
+    }
+    return container;
 #endif
 }

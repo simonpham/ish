@@ -4,3 +4,19 @@
 
 // ARM64 app release version, independent of inherited non-ARM64 targets.
 MARKETING_VERSION = 2.6.1
+
+// The engine is hand-written ARM64 (gadget assembly, generated cpu-offsets
+// header): it has no x86_64 slice. Pin the simulator to arm64 too, so a
+// universal 'x86_64 arm64' sim build never tries to assemble gadgets for
+// x86_64 or emit one offsets header from two architectures.
+ARCHS = arm64
+
+// mach_exc.defs is a macOS SDK file; Xcode's built-in MiG handler passes
+// -target <slice> (e.g. arm64-apple-ios15.0-simulator), which makes mig
+// resolve mach/*.defs includes against the slice SDK and lose
+// mach_port_t / std_types.defs. Point its include resolution at the macOS
+// SDK the defs belong to. xcconfig cannot run $(shell), so derive the path
+// from the toolchain (DEVELOPER_DIR is always set): the macOS SDK dir is a
+// sibling of the file's own path ( Platforms/MacOSX.platform/Developer/SDKs ).
+MACOSX_SDK_DIR = $(DEVELOPER_DIR)/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+OTHER_MIGFLAGS = -isysroot $(MACOSX_SDK_DIR) -Wno-incompatible-sysroot
