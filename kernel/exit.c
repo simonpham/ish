@@ -177,8 +177,15 @@ noreturn void do_exit(int status) {
     struct task *new_parent = find_new_parent(current);
     struct task *child, *tmp;
     list_for_each_entry_safe(&current->children, child, tmp, siblings) {
-        child->parent = new_parent;
         list_remove(&child->siblings);
+        // When init itself exits, find_new_parent falls back to pid 1, which
+        // is current: re-adding the child to the list being walked never
+        // ends. Leave the child without a parent instead.
+        if (new_parent == NULL || new_parent == current) {
+            child->parent = NULL;
+            continue;
+        }
+        child->parent = new_parent;
         list_add(&new_parent->children, &child->siblings);
     }
 
