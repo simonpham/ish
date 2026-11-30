@@ -7,7 +7,7 @@
 
 #define FIBER_INITIAL_HASH_SIZE (1 << 10)
 #define FIBER_CACHE_SIZE (1 << 12)  // 4096 entries
-#define FIBER_PAGE_HASH_SIZE (1 << 10)
+#define FIBER_PAGE_HASH_SIZE (1 << 14)
 
 // Keep insertion, resize and lookup on the same bucket mapping. ARM64 PCs
 // are four-byte aligned; raw address modulo a power-of-two table leaves
