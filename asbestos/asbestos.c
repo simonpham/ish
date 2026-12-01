@@ -1510,6 +1510,13 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
     frame->last_block = NULL;
     frame->cpu = *cpu;
     assert(asbestos->mmu == cpu->mmu);
+    // Every 1024 blocks the thread leaves for the timer (INT_TIMER), letting
+    // go of its address space's locks. Chained gadgets and native code count
+    // the blocks they run themselves and come back here when the count is a
+    // multiple of 1024, after which this loop's own count is one past it: so
+    // the timer is due once the count has crossed into another 1024, wherever
+    // it was counted.
+    uint32_t tick = (uint32_t) frame->cpu.cycle >> 10;
 
     int interrupt = INT_NONE;
     int crash_retry_count = 0;
@@ -1579,7 +1586,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 frame->last_block = NULL;
                 if (__atomic_exchange_n(frame->cpu.poked_ptr, false, __ATOMIC_ACQUIRE))
                     interrupt = INT_TIMER;
-                else if ((++frame->cpu.cycle & ((1 << 10) - 1)) == 0)
+                else if ((uint32_t) ++frame->cpu.cycle >> 10 != tick)
                     interrupt = INT_TIMER;
                 continue;
             }
@@ -1787,7 +1794,7 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
                 __atomic_load_n(frame->cpu.poked_ptr, __ATOMIC_RELAXED) &&
                 __atomic_exchange_n(frame->cpu.poked_ptr, false, __ATOMIC_ACQUIRE))
             interrupt = INT_TIMER;
-        if (interrupt == INT_NONE && (++frame->cpu.cycle & ((1 << 10) - 1)) == 0)
+        if (interrupt == INT_NONE && (uint32_t) ++frame->cpu.cycle >> 10 != tick)
             interrupt = INT_TIMER;
         // PC histogram: sample on every block exit (not just timer ticks).
         // Weight by guest insn count of the block just executed; this gives
