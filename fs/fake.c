@@ -1321,6 +1321,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
             return 0;
         }
     }
@@ -1356,6 +1357,7 @@ int fakefs_bind_mount(const char *linux_path, const char *host_path, bool read_o
                 g_bind_mounts[i].active = false;
                 return _EINVAL;
             }
+            bind_link_record(&g_fakefs_mount->fakefs, host_link);
 
             /* Verify the symlink was created correctly */
             char readbuf[PATH_MAX];
@@ -1413,6 +1415,7 @@ int fakefs_bind_unmount(const char *linux_path) {
             char host_link[PATH_MAX];
             snprintf(host_link, sizeof(host_link), "%s", fix_path(linux_path));
             unlinkat(g_fakefs_mount->root_fd, host_link, 0);
+            bind_link_forget(&g_fakefs_mount->fakefs, host_link);
 
             return 0;
         }
