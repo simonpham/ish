@@ -179,6 +179,21 @@ else
         echo "failed to build regress_exec_threads" >&2
         status=1
     fi
+
+    # poll/select/epoll as Linux answers them: hangups, timeouts (ppoll's
+    # below a millisecond too), select's count of set bits, wake-up latency.
+    echo
+    echo "########## poll semantics ##########"
+    if "$CC_GUEST" -static -O0 -Wall -pthread -o "$GUEST_ROOT/tmp/regress_poll_semantics" \
+            tests/regress/regress_poll_semantics.c; then
+        out=$(timeout 300 "$ISH" "$MOUNT_FLAG" "$ROOTFS" /tmp/regress_poll_semantics 2>/dev/null)
+        echo "$out" | grep -v '^    NOTE'
+        echo "$out" | grep -Eq '^[0-9]+ passed, 0 failed$' || status=1
+        rm -f "$GUEST_ROOT/tmp/regress_poll_semantics"
+    else
+        echo "failed to build regress_poll_semantics" >&2
+        status=1
+    fi
 fi
 
 echo
