@@ -332,6 +332,24 @@ static bool is_under_bind_mount(const char *path) {
     return false;
 }
 
+/* On a bind mount the host's executable bit shows through a row that has
+ * none: a program the host wrote there, or made executable after its row was
+ * made, can be started. */
+static mode_t_ bind_mount_mode(mode_t_ guest_mode, mode_t_ host_mode) {
+    if (S_ISREG(guest_mode) && !(guest_mode & 0111) && (host_mode & 0111))
+        return guest_mode | 0111;
+    return guest_mode;
+}
+
+static mode_t_ bind_mount_fd_mode(struct fd *fd, mode_t_ guest_mode, mode_t_ host_mode) {
+    if (bind_mount_mode(guest_mode, host_mode) == guest_mode)
+        return guest_mode;
+    char fd_path[MAX_PATH];
+    if (realfs_getpath(fd, fd_path) == 0 && is_under_bind_mount(fd_path))
+        return guest_mode | 0111;
+    return guest_mode;
+}
+
 /* Return true if `path` is at or under a bind mount that was registered
  * with read_only=true. Used by the fakefs write entry points to reject
  * modifications with EROFS. Root bypasses the DAC access_check path, so
@@ -840,6 +858,7 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         return _ENOENT;
     }
     int err;
+    mode_t_ host_mode = 0;
     char host_stat_path[PATH_MAX];
     if (bind_mount_translate_path(path, host_stat_path, sizeof(host_stat_path))) {
         /* For bind-mounted paths, stat the host path directly to avoid
@@ -861,6 +880,7 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
         fake_stat->atime = platform_stat_atime_sec(&real_stat);
         fake_stat->mtime = platform_stat_mtime_sec(&real_stat);
         fake_stat->ctime = platform_stat_ctime_sec(&real_stat);
+        host_mode = real_stat.st_mode;
         err = 0;
     } else {
         err = realfs.stat(mount, path, fake_stat);
@@ -869,7 +889,7 @@ static int fakefs_stat(struct mount *mount, const char *path, struct statbuf *fa
     if (err < 0)
         return err;
     fake_stat->inode = inode;
-    fake_stat->mode = ishstat.mode;
+    fake_stat->mode = bind_mount_mode(ishstat.mode, host_mode);
     fake_stat->uid = ishstat.uid;
     fake_stat->gid = ishstat.gid;
     fake_stat->rdev = ishstat.rdev;
@@ -882,12 +902,13 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
     int err = realfs.fstat(fd, fake_stat);
     if (err < 0)
         return err;
+    mode_t_ host_mode = fake_stat->mode;
     // [T-ish-exec-fewer-meta-txns] The row fakefs_open read a moment ago,
     // consumed once (see struct fd).
     if (fd->fake_open_stat.valid) {
         fd->fake_open_stat.valid = false;
         fake_stat->inode = fd->fake_inode;
-        fake_stat->mode = fd->fake_open_stat.mode;
+        fake_stat->mode = bind_mount_fd_mode(fd, fd->fake_open_stat.mode, host_mode);
         fake_stat->uid = fd->fake_open_stat.uid;
         fake_stat->gid = fd->fake_open_stat.gid;
         fake_stat->rdev = fd->fake_open_stat.rdev;
@@ -919,7 +940,7 @@ static int fakefs_fstat(struct fd *fd, struct statbuf *fake_stat) {
     }
     db_commit(fs);
     fake_stat->inode = fd->fake_inode;
-    fake_stat->mode = ishstat.mode;
+    fake_stat->mode = bind_mount_fd_mode(fd, ishstat.mode, host_mode);
     fake_stat->uid = ishstat.uid;
     fake_stat->gid = ishstat.gid;
     fake_stat->rdev = ishstat.rdev;
